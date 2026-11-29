@@ -6,11 +6,15 @@ use gpui::{
     WindowOptions,
 };
 
+mod audio;
 mod captions;
 mod components;
+mod frames;
 mod panels;
+mod project;
 mod shell;
 mod theme;
+mod video_track;
 
 use shell::Shell;
 

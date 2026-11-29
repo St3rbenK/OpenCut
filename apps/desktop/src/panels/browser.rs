@@ -1,23 +1,49 @@
-use gpui::{App, Context, Entity, PathPromptOptions, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, ObjectFit, PathPromptOptions, Window, div, img, prelude::*, px,
+};
 
-use crate::captions::{CaptionTrack, format_timestamp, srt};
+use crate::captions::{format_timestamp, srt};
 use crate::components::{Button, ButtonSize, ButtonVariant, Label, Separator};
-use crate::panels::select_caption_on_click;
+use crate::panels::{format_duration, on_project, select_caption_on_click};
+use crate::project::Project;
 use crate::theme::ActiveTheme;
 
-/// Caption list: shows every caption and lets you select several at once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Media,
+    Captions,
+}
+
+/// Left panel: the media library and the caption list.
 pub(crate) struct Browser {
-    track: Entity<CaptionTrack>,
-    status: Option<SharedString>,
+    project: Entity<Project>,
+    tab: Tab,
 }
 
 impl Browser {
-    pub(crate) fn new(track: Entity<CaptionTrack>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&track, |_, _, cx| cx.notify()).detach();
+    pub(crate) fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&project, |_, _, cx| cx.notify()).detach();
         Self {
-            track,
-            status: None,
+            project,
+            tab: Tab::Media,
         }
+    }
+
+    fn import_media(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Import".into()),
+        });
+        let project = self.project.clone();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let _ = project.update(cx, |project, cx| project.import(paths, cx));
+        })
+        .detach();
     }
 
     fn import_srt(&mut self, cx: &mut Context<Self>) {
@@ -27,28 +53,24 @@ impl Browser {
             multiple: false,
             prompt: Some("Import".into()),
         });
-        let track = self.track.clone();
-        cx.spawn(async move |this, cx| {
+        let project = self.project.clone();
+        cx.spawn(async move |_, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let status = match std::fs::read_to_string(&path) {
-                Ok(contents) => {
-                    let cues = srt::parse(&contents);
-                    let count = cues.len();
-                    let _ = track.update(cx, |track, cx| {
-                        track.replace_all(cues);
-                        cx.notify();
-                    });
-                    format!("Imported {count} captions")
-                }
-                Err(error) => format!("Could not read file: {error}"),
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.status = Some(status.into());
+            let _ = project.update(cx, |project, cx| {
+                project.status = Some(match std::fs::read_to_string(&path) {
+                    Ok(contents) => {
+                        let cues = srt::parse(&contents);
+                        let count = cues.len();
+                        project.captions.replace_all(cues);
+                        format!("Imported {count} captions").into()
+                    }
+                    Err(error) => format!("Could not read file: {error}").into(),
+                });
                 cx.notify();
             });
         })
@@ -56,13 +78,14 @@ impl Browser {
     }
 
     fn export_srt(&mut self, cx: &mut Context<Self>) {
-        let contents = self.track.read(cx).to_srt();
+        let contents = self.project.read(cx).captions.to_srt();
         let directory = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let path = cx.prompt_for_new_path(&directory, Some("captions.srt"));
-        cx.spawn(async move |this, cx| {
+        let project = self.project.clone();
+        cx.spawn(async move |_, cx| {
             let Ok(Ok(Some(path))) = path.await else {
                 return;
             };
@@ -70,20 +93,132 @@ impl Browser {
                 Ok(()) => format!("Saved {}", path.display()),
                 Err(error) => format!("Could not save file: {error}"),
             };
-            let _ = this.update(cx, |this, cx| {
-                this.status = Some(status.into());
+            let _ = project.update(cx, |project, cx| {
+                project.status = Some(status.into());
                 cx.notify();
             });
         })
         .detach();
     }
-}
 
-impl Render for Browser {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_button(&self, tab: Tab, label: &'static str, cx: &mut Context<Self>) -> Button {
+        Button::new(label, label)
+            .size(ButtonSize::Small)
+            .variant(if self.tab == tab {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Ghost
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.tab = tab;
+                cx.notify();
+            }))
+    }
+
+    fn media_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = window.theme();
         let colors = theme.colors;
-        let track = self.track.read(cx);
+        let project = self.project.read(cx);
+
+        let items = project.video.media().iter().map(|asset| {
+            let thumbnail = project.thumbnails.get(&asset.id).cloned();
+            let details = match asset.info.video {
+                Some(video) => format!(
+                    "{} · {}×{}",
+                    format_duration(asset.info.duration),
+                    video.width,
+                    video.height
+                ),
+                None => format!("{} · audio", format_duration(asset.info.duration)),
+            };
+            let id = asset.id;
+            div()
+                .flex()
+                .gap_2()
+                .p_1p5()
+                .items_center()
+                .rounded(theme.radius)
+                .hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(64.))
+                        .h(px(36.))
+                        .rounded_sm()
+                        .overflow_hidden()
+                        .bg(gpui::black())
+                        .when_some(thumbnail, |this, image| {
+                            this.child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().truncate().child(asset.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(details),
+                        ),
+                )
+                .child(
+                    Button::new(("add-media", id), "+")
+                        .size(ButtonSize::IconSmall)
+                        .variant(ButtonVariant::Outline)
+                        .on_click(on_project(&self.project, move |project, cx| {
+                            project.add_to_timeline(id, cx)
+                        })),
+                )
+        });
+
+        let empty = project.video.media().is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div().flex().gap_1().p_2().child(
+                    Button::new("import-media", "Import media")
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _, _, cx| this.import_media(cx))),
+                ),
+            )
+            .child(Separator::horizontal())
+            .child(
+                div()
+                    .id("media-list")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .gap_0p5()
+                    .p_1()
+                    .overflow_y_scroll()
+                    .when(empty, |this| {
+                        this.child(
+                            div()
+                                .p_2()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(
+                                    "Import videos (mp4, mov, mkv, webm…) or audio. \
+                                     They go to the end of the timeline.",
+                                ),
+                        )
+                    })
+                    .children(items),
+            )
+    }
+
+    fn captions_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = window.theme();
+        let colors = theme.colors;
+        let project = self.project.read(cx);
+        let track = &project.captions;
         let selected = track.selection_len();
         let total = track.captions().len();
 
@@ -109,7 +244,7 @@ impl Render for Browser {
                             .hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
                     }
                 })
-                .on_click(select_caption_on_click(&self.track, caption.id))
+                .on_click(select_caption_on_click(&self.project, caption.id))
                 .child(
                     div()
                         .text_xs()
@@ -123,30 +258,18 @@ impl Render for Browser {
                 .child(div().text_sm().child(caption.text.replace('\n', " ")))
         });
 
-        let track_entity = self.track.clone();
         div()
             .flex()
             .flex_col()
-            .w_1_4()
-            .h_full()
-            .border_r_1()
-            .border_color(colors.sidebar_border)
-            .bg(colors.sidebar)
-            .text_color(colors.sidebar_foreground)
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .p_2()
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(Label::new("Captions"))
-                            .child(Label::new(format!("{selected}/{total} selected")).muted()),
-                    )
+                    .child(Label::new(format!("{selected}/{total} selected")).muted())
                     .child(
                         div()
                             .flex()
@@ -168,34 +291,26 @@ impl Render for Browser {
                                 Button::new("add-caption", "Add")
                                     .variant(ButtonVariant::Outline)
                                     .size(ButtonSize::Small)
-                                    .on_click({
-                                        let track = track_entity.clone();
-                                        move |_, _, cx: &mut App| {
-                                            track.update(cx, |track, cx| {
-                                                track.add_caption();
-                                                cx.notify();
-                                            })
-                                        }
-                                    }),
+                                    .on_click(on_project(&self.project, |project, cx| {
+                                        let start = project.playhead;
+                                        let id = project.captions.add_caption(start);
+                                        project.select_caption(
+                                            id,
+                                            crate::captions::SelectMode::Replace,
+                                            cx,
+                                        );
+                                    })),
                             )
                             .child(
                                 Button::new("select-all", "Select all")
                                     .variant(ButtonVariant::Ghost)
                                     .size(ButtonSize::Small)
-                                    .on_click({
-                                        let track = track_entity.clone();
-                                        move |_, _, cx: &mut App| {
-                                            track.update(cx, |track, cx| {
-                                                track.select_all();
-                                                cx.notify();
-                                            })
-                                        }
-                                    }),
+                                    .on_click(on_project(&self.project, |project, cx| {
+                                        project.captions.select_all();
+                                        cx.notify();
+                                    })),
                             ),
-                    )
-                    .when_some(self.status.clone(), |this, status| {
-                        this.child(Label::new(status).muted())
-                    }),
+                    ),
             )
             .child(Separator::horizontal())
             .child(
@@ -216,5 +331,39 @@ impl Render for Browser {
                     .text_color(colors.muted_foreground)
                     .child("Shift-click: range · Cmd/Ctrl-click: add/remove · Esc: clear"),
             )
+    }
+}
+
+impl Render for Browser {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = window.theme().colors;
+        let status = self.project.read(cx).status.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .w_1_4()
+            .h_full()
+            .border_r_1()
+            .border_color(colors.sidebar_border)
+            .bg(colors.sidebar)
+            .text_color(colors.sidebar_foreground)
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .p_2()
+                    .child(self.tab_button(Tab::Media, "Media", cx))
+                    .child(self.tab_button(Tab::Captions, "Captions", cx)),
+            )
+            .child(Separator::horizontal())
+            .map(|this| match self.tab {
+                Tab::Media => this.child(self.media_tab(window, cx)),
+                Tab::Captions => this.child(self.captions_tab(window, cx)),
+            })
+            .when_some(status, |this, status| {
+                this.child(Separator::horizontal())
+                    .child(div().p_2().child(Label::new(status).muted()))
+            })
     }
 }

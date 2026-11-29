@@ -1,8 +1,9 @@
 name: Desktop release
 
 # Builds the GPUI desktop app for macOS (universal: Apple silicon + Intel)
-# and Windows (x86_64) and publishes them as a GitHub release.
-# Push a tag like `desktop-v0.1.0`, or run it by hand with a tag name.
+# and Windows (x86_64), with the FFmpeg libraries it decodes with, and
+# publishes them as a GitHub release.
+# Push a tag like `desktop-v0.2.0`, or run it by hand with a tag name.
 # The builds are not code-signed or notarized yet.
 
 on:
@@ -11,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create, e.g. desktop-v0.1.0"
+        description: "Release tag to create, e.g. desktop-v0.2.0"
         required: true
 
 permissions:
@@ -28,9 +29,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Read the pinned Rust version
+      - name: Read the pinned versions
         id: pins
-        run: echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "bun=$(sed -n 's/^bun *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg=$(jq -r .version crates/media/setup/ffmpeg.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.pins.outputs.bun }}
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -39,24 +47,56 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: .cache/media
+          key: ffmpeg-macos-${{ hashFiles('crates/media/setup/**') }}
+
+      - name: Build FFmpeg (both architectures)
+        run: |
+          brew install nasm
+          bun run crates/media/setup/setup.ts --target macos-aarch64
+          bun run crates/media/setup/setup.ts --target macos-x86_64
+
+      - name: Test decoding
+        run: |
+          export FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-aarch64"
+          export DYLD_LIBRARY_PATH="$FFMPEG_DIR/lib"
+          cargo test --release -p opencut-media --target aarch64-apple-darwin
+
       - name: Build
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          cargo build --release -p opencut-desktop --target aarch64-apple-darwin
-          cargo build --release -p opencut-desktop --target x86_64-apple-darwin
+          for arch in aarch64 x86_64; do
+            FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-$arch" \
+              cargo build --release -p opencut-desktop --target "$arch-apple-darwin"
+          done
 
       - name: Bundle OpenCut.app
         run: |
           version="${TAG#desktop-v}"
+          arm="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-aarch64"
+          intel="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-x86_64"
           app="dist/OpenCut.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          lipo -create -output "$app/Contents/MacOS/opencut-desktop" \
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources/FFmpeg"
+          binary="$app/Contents/MacOS/opencut-desktop"
+          lipo -create -output "$binary" \
             target/aarch64-apple-darwin/release/opencut-desktop \
             target/x86_64-apple-darwin/release/opencut-desktop
+          # Every FFmpeg library the app links (by @rpath name), made universal.
+          for name in $(otool -L "$binary" | awk '/@rpath\//{sub("@rpath/","",$1); print $1}'); do
+            lipo -create -output "$app/Contents/Frameworks/$name" "$arm/lib/$name" "$intel/lib/$name"
+          done
+          cp "$arm"/COPYING.LGPLv2.1 "$arm"/LICENSE.md "$arm"/BUILD.md "$app/Contents/Resources/FFmpeg/"
           sed "s/__VERSION__/$version/g" apps/desktop/packaging/macos/Info.plist > "$app/Contents/Info.plist"
           # Ad-hoc signature: required for Apple silicon to launch the binary at all.
-          codesign --force --deep --sign - "$app"
+          codesign --force --sign - "$app"/Contents/Frameworks/*.dylib
+          codesign --force --sign - "$app"
+          # Smoke test: the app's libraries all resolve.
+          otool -L "$binary"
+          ls -la "$app/Contents/Frameworks"
           ditto -c -k --keepParent "$app" "dist/OpenCut-$version-macos-universal.zip"
           hdiutil create -volname OpenCut -srcfolder "$app" -ov -format UDZO \
             "dist/OpenCut-$version-macos-universal.dmg"
@@ -74,10 +114,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Read the pinned Rust version
+      - name: Read the pinned versions
         id: pins
         shell: bash
-        run: echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "bun=$(sed -n 's/^bun *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg=$(jq -r .version crates/media/setup/ffmpeg.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.pins.outputs.bun }}
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -85,16 +132,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build
-        run: cargo build --release -p opencut-desktop
+      - name: Get FFmpeg (pinned prebuilt)
+        run: bun run crates/media/setup/setup.ts
+
+      - name: Test decoding and build
+        shell: bash
+        run: |
+          export FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-windows-x86_64"
+          export LIBCLANG_PATH="C:/Program Files/LLVM/bin"
+          export PATH="$FFMPEG_DIR/bin:$PATH"
+          cargo test --release -p opencut-media
+          cargo build --release -p opencut-desktop
 
       - name: Package
         shell: pwsh
         run: |
           $version = $env:TAG -replace '^desktop-v', ''
-          New-Item -ItemType Directory -Force -Path dist/OpenCut | Out-Null
+          $ffmpeg = ".cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path dist/OpenCut/FFmpeg | Out-Null
           Copy-Item target/release/opencut-desktop.exe dist/OpenCut/OpenCut.exe
-          Compress-Archive -Path dist/OpenCut/* -DestinationPath "dist/OpenCut-$version-windows-x86_64.zip"
+          Copy-Item "$ffmpeg/bin/*.dll" dist/OpenCut/
+          Copy-Item "$ffmpeg/LICENSE*" dist/OpenCut/FFmpeg/ -ErrorAction SilentlyContinue
+          Get-ChildItem dist/OpenCut
+          Compress-Archive -Path dist/OpenCut -DestinationPath "dist/OpenCut-$version-windows-x86_64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -119,18 +179,24 @@ jobs:
           prerelease: true
           files: dist/*
           body: |
-            OpenCut desktop app, built with GPUI (100% Rust).
+            OpenCut desktop app, built with GPUI (100% Rust), decoding with FFmpeg.
 
-            **New:** select several captions at once (Shift-click for a range,
-            Cmd/Ctrl-click to add or remove, Cmd/Ctrl-A for all) and change their
-            font size, color, bold, italic, background and position together.
-            Import and export `.srt` files.
+            **What it does**
+            - Import videos and audio (mp4, mov, mkv, webm, mp3…). They go to the end of the timeline.
+            - Play with sound (Space), scrub by clicking or dragging on the timeline, ←/→ to move 1 s.
+            - Split a clip at the playhead (S or Cmd/Ctrl-B) and delete clips (Backspace); later clips close the gap.
+            - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove,
+              Cmd/Ctrl-A for all) and change font size, color, bold, italic, background and position together.
+              Import and export `.srt`.
+            - Not yet: exporting the edited video.
 
             **Downloads**
-            - macOS (Apple silicon + Intel): `.dmg` or `.zip`
-            - Windows 10/11 (x64): `.zip`, then run `OpenCut.exe`
+            - macOS 11+ (Apple silicon + Intel): `.dmg` or `.zip`
+            - Windows 10/11 (x64): `.zip`, unzip the whole folder, then run `OpenCut.exe`
 
             These builds are not code-signed yet.
             - macOS: right-click OpenCut.app → Open the first time, or run
               `xattr -cr /Applications/OpenCut.app`.
             - Windows: in the SmartScreen prompt choose "More info" → "Run anyway".
+
+            FFmpeg is included under the LGPL 2.1 (licence and build recipe in the app's FFmpeg folder).

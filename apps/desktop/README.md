@@ -5,6 +5,13 @@ Built with [GPUI](https://www.gpui.rs).
 > [!WARNING]
 > Very early.
 
+## Editing
+
+- **Media → Import media** adds videos or audio to the library and the end of the video track (files passed on the command line open too).
+- **Space** plays with sound; click or drag on the timeline to scrub; ←/→ move one second.
+- **S** (or Cmd/Ctrl-B) splits the clip under the playhead; **Backspace** deletes the selected clip and later clips close the gap.
+- Exporting the edited video is not there yet.
+
 ## Captions
 
 The caption list, timeline and preview share one selection:
@@ -17,6 +24,15 @@ The caption list, timeline and preview share one selection:
 ## Running
 
 Rust is pinned in `.prototools` at the repo root (`proto use` installs it).
+
+Decoding uses FFmpeg's shared libraries. Get the pinned build once (a prebuilt on Windows and Linux, built from source on macOS) and point `FFMPEG_DIR` at it:
+
+```sh
+bun run crates/media/setup/setup.ts
+export FFMPEG_DIR=$PWD/.cache/media/ffmpeg-8.1.3-macos-aarch64   # your platform
+```
+
+On Windows, also put `%FFMPEG_DIR%\bin` on `PATH` and, for bindgen, set `LIBCLANG_PATH` to LLVM's `bin`.
 
 ```sh
 moon run desktop:dev     # cargo run
@@ -37,4 +53,4 @@ The first build compiles GPUI from source and takes a while. The root `Cargo.loc
 
 ## Releases
 
-Pushing a `desktop-v*` tag runs `.github/workflows/desktop-release.yml`, which builds a universal macOS `.app` (`.dmg`/`.zip`) and a Windows `.exe` (`.zip`) and publishes them as a GitHub release. The builds are not code-signed yet.
+Pushing a `desktop-v*` tag runs `.github/workflows/desktop-release.yml`, which builds a universal macOS `.app` (`.dmg`/`.zip`) and a Windows `.exe` (`.zip`), each with the FFmpeg libraries it needs, and publishes them as a GitHub release. The builds are not code-signed yet.

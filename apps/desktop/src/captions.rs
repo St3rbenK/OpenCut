@@ -157,8 +157,6 @@ pub(crate) struct CaptionTrack {
     selected: BTreeSet<CaptionId>,
     anchor: Option<CaptionId>,
     next_id: CaptionId,
-    /// Playhead, in seconds.
-    pub playhead: f64,
 }
 
 impl CaptionTrack {
@@ -211,9 +209,8 @@ impl CaptionTrack {
         id
     }
 
-    /// Adds a caption after the last one, styled like the selection's first caption.
-    pub(crate) fn add_caption(&mut self) -> CaptionId {
-        let start = self.duration();
+    /// Adds a two-second caption at `start`, styled like the selection's first caption.
+    pub(crate) fn add_caption(&mut self, start: f64) -> CaptionId {
         let style = self
             .selected_captions()
             .next()
@@ -229,7 +226,6 @@ impl CaptionTrack {
         self.captions.clear();
         self.selected.clear();
         self.anchor = None;
-        self.playhead = 0.0;
         for (start, end, text) in cues {
             self.push(start, end, text, CaptionStyle::default());
         }
@@ -253,23 +249,26 @@ impl CaptionTrack {
         self.captions.iter().position(|caption| caption.id == id)
     }
 
-    pub(crate) fn select(&mut self, id: CaptionId, mode: SelectMode) {
-        let Some(index) = self.index_of(id) else {
-            return;
-        };
+    /// Updates the selection. Returns the clicked caption's start when the
+    /// playhead should jump to it (it was selected, not deselected).
+    pub(crate) fn select(&mut self, id: CaptionId, mode: SelectMode) -> Option<f64> {
+        let index = self.index_of(id)?;
+        let start = self.captions[index].start;
         match mode {
             SelectMode::Replace => {
                 self.selected.clear();
                 self.selected.insert(id);
                 self.anchor = Some(id);
-                self.playhead = self.captions[index].start;
+                Some(start)
             }
             SelectMode::Toggle => {
-                if !self.selected.remove(&id) {
-                    self.selected.insert(id);
-                    self.playhead = self.captions[index].start;
-                }
                 self.anchor = Some(id);
+                if self.selected.remove(&id) {
+                    None
+                } else {
+                    self.selected.insert(id);
+                    Some(start)
+                }
             }
             SelectMode::Range => {
                 let anchor = self.anchor.and_then(|anchor| self.index_of(anchor));
@@ -280,6 +279,7 @@ impl CaptionTrack {
                 self.selected.clear();
                 self.selected
                     .extend(self.captions[from..=to].iter().map(|caption| caption.id));
+                Some(start)
             }
         }
     }

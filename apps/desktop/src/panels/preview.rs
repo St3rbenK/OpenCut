@@ -1,31 +1,103 @@
-use gpui::{Context, Entity, FontWeight, Window, div, prelude::*, px, rgb, rgba};
+use std::sync::Arc;
 
-use crate::captions::{CaptionPosition, CaptionTrack};
-use crate::panels::select_caption_on_click;
+use gpui::{
+    Context, Entity, FontWeight, ObjectFit, RenderImage, Window, div, img, prelude::*, px, rgb,
+    rgba,
+};
+
+use crate::captions::CaptionPosition;
+use crate::components::{Button, ButtonSize, ButtonVariant};
+use crate::frames::{FrameRequest, FrameServer, to_render_image};
+use crate::panels::{format_duration, on_project, select_caption_on_click};
+use crate::project::Project;
 use crate::theme::ActiveTheme;
 
-/// Shows the captions under the playhead in a 16:9 frame.
+/// The frame under the playhead with its captions, and the transport.
 pub(crate) struct Preview {
-    track: Entity<CaptionTrack>,
+    project: Entity<Project>,
+    frames: FrameServer,
+    last_request: Option<FrameRequest>,
+    image: Option<Arc<RenderImage>>,
 }
 
-impl Preview {
-    pub(crate) fn new(track: Entity<CaptionTrack>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&track, |_, _, cx| cx.notify()).detach();
-        Self { track }
-    }
-}
-
-/// Preview frame size; caption font sizes are scaled from a 1080p frame.
+/// Preview frame size; caption font sizes are given for a 1080p frame.
 const FRAME_WIDTH: f32 = 640.;
 const FRAME_HEIGHT: f32 = 360.;
 const SCALE: f32 = FRAME_HEIGHT / 1080.;
 
+impl Preview {
+    pub(crate) fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        let (frames, decoded) = FrameServer::start();
+        cx.observe(&project, |this, _, cx| this.request_frame(cx))
+            .detach();
+        cx.spawn(async move |this, cx| {
+            while let Ok((request, frame)) = decoded.recv_async().await {
+                let image = frame.map(to_render_image);
+                let alive = this.update(cx, |this, cx| {
+                    // Drop answers to requests that are no longer wanted.
+                    if this.last_request.as_ref().map(|r| &r.path) != Some(&request.path) {
+                        return;
+                    }
+                    this.set_image(image, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            project,
+            frames,
+            last_request: None,
+            image: None,
+        }
+    }
+
+    fn set_image(&mut self, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if let Some(old) = std::mem::replace(&mut self.image, image) {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
+    }
+
+    fn request_frame(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let wanted = project.video.clip_at(project.playhead).and_then(|placed| {
+            let asset = project.video.asset(placed.clip.media)?;
+            asset.info.video?;
+            Some(FrameRequest {
+                path: asset.path.clone(),
+                time: placed.source_time(project.playhead),
+            })
+        });
+        match wanted {
+            None => {
+                self.last_request = None;
+                if self.image.is_some() {
+                    self.set_image(None, cx);
+                }
+            }
+            Some(request) => {
+                let same = self.last_request.as_ref().is_some_and(|last| {
+                    last.path == request.path && (last.time - request.time).abs() < 1.0 / 240.0
+                });
+                if !same {
+                    self.frames.request(request.clone());
+                    self.last_request = Some(request);
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
-        let track = self.track.read(cx);
-        let playhead = track.playhead;
+        let project = self.project.read(cx);
+        let playhead = project.playhead;
+        let track = &project.captions;
 
         let mut slots: [Vec<_>; 3] = Default::default();
         for caption in track.active_at(playhead) {
@@ -56,11 +128,13 @@ impl Render for Preview {
                         gpui::transparent_black()
                     })
                     .cursor_pointer()
-                    .on_click(select_caption_on_click(&self.track, caption.id))
+                    .on_click(select_caption_on_click(&self.project, caption.id))
                     .child(caption.text.clone()),
             );
         }
         let [top, middle, bottom] = slots;
+        let playing = project.is_playing();
+        let duration = project.duration();
 
         div()
             .flex()
@@ -69,44 +143,70 @@ impl Render for Preview {
             .h_full()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap_3()
+            .p_3()
             .bg(colors.background)
             .child(
                 div()
+                    .relative()
                     .w(px(FRAME_WIDTH))
                     .h(px(FRAME_HEIGHT))
                     .max_w_full()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .items_center()
-                    .p_4()
-                    .bg(rgb(0x111111))
+                    .bg(rgb(0x000000))
                     .rounded_md()
                     .overflow_hidden()
-                    .child(div().flex().flex_col().items_center().gap_1().children(top))
+                    .when_some(self.image.clone(), |this, image| {
+                        this.child(
+                            img(image)
+                                .absolute()
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
                     .child(
                         div()
+                            .absolute()
+                            .size_full()
                             .flex()
                             .flex_col()
+                            .justify_between()
                             .items_center()
-                            .gap_1()
-                            .children(middle),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_1()
-                            .children(bottom),
+                            .p_4()
+                            .child(div().flex().flex_col().items_center().gap_1().children(top))
+                            .child(div().flex().flex_col().items_center().gap_1().children(middle))
+                            .child(div().flex().flex_col().items_center().gap_1().children(bottom)),
                     ),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(crate::captions::format_timestamp(playhead)),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("rewind", "⏮")
+                            .size(ButtonSize::IconSmall)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(on_project(&self.project, |project, cx| {
+                                project.seek(0.0, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("play", if playing { "Pause" } else { "Play" })
+                            .size(ButtonSize::Small)
+                            .on_click(on_project(&self.project, |project, cx| {
+                                project.toggle_play(cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(format!(
+                                "{} / {}",
+                                format_duration(playhead),
+                                format_duration(duration)
+                            )),
+                    ),
             )
     }
 }

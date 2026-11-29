@@ -1,0 +1,101 @@
+//! Decoding for OpenCut, on the FFmpeg build that `setup/setup.ts` makes.
+//!
+//! [`probe`] reads what a file holds, [`VideoDecoder`] gives the frame
+//! shown at any time (decoding forward while playing, seeking otherwise),
+//! and [`AudioDecoder`] gives interleaved stereo `f32` samples from any time.
+
+use std::path::Path;
+use std::sync::Once;
+
+use ffmpeg_next as ffmpeg;
+
+mod audio;
+mod video;
+
+pub use audio::AudioDecoder;
+pub use video::{VideoDecoder, VideoFrame};
+
+pub type Error = ffmpeg::Error;
+
+/// Sets FFmpeg up once; every entry point calls it.
+pub fn init() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = ffmpeg::init();
+        ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Error);
+    });
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaInfo {
+    /// Seconds.
+    pub duration: f64,
+    /// Present when the file has a video stream.
+    pub video: Option<VideoInfo>,
+    pub has_audio: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: f64,
+}
+
+/// Reads a file's duration and streams without decoding it.
+pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
+    init();
+    let input = ffmpeg::format::input(path)?;
+    let mut duration = if input.duration() > 0 {
+        input.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE)
+    } else {
+        0.0
+    };
+
+    let video = match input.streams().best(ffmpeg::media::Type::Video) {
+        Some(stream) => {
+            let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?
+                .decoder()
+                .video()?;
+            if duration <= 0.0 && stream.duration() > 0 {
+                duration = stream.duration() as f64 * f64::from(stream.time_base());
+            }
+            let rate = stream.avg_frame_rate();
+            Some(VideoInfo {
+                width: decoder.width(),
+                height: decoder.height(),
+                frame_rate: if rate.denominator() != 0 && rate.numerator() > 0 {
+                    f64::from(rate)
+                } else {
+                    30.0
+                },
+            })
+        }
+        None => None,
+    };
+    let has_audio = input.streams().best(ffmpeg::media::Type::Audio).is_some();
+    if video.is_none() && !has_audio {
+        return Err(ffmpeg::Error::StreamNotFound);
+    }
+    Ok(MediaInfo {
+        duration,
+        video,
+        has_audio,
+    })
+}
+
+/// Seconds of a stream's own start, which timestamps are measured from.
+fn stream_start(stream: &ffmpeg::format::stream::Stream) -> f64 {
+    let start = stream.start_time();
+    if start == ffmpeg::ffi::AV_NOPTS_VALUE {
+        0.0
+    } else {
+        start as f64 * f64::from(stream.time_base())
+    }
+}
+
+/// Seeks the whole file to the keyframe at or before `seconds`.
+fn seek(input: &mut ffmpeg::format::context::Input, seconds: f64) -> Result<(), Error> {
+    let ts = (seconds.max(0.0) * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
+    input.seek(ts, ..ts)
+}

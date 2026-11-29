@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
   'apps/desktop',
-  # 'crates/*',
+  'crates/media',
 ]
 
 [workspace.package]
