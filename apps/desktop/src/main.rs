@@ -1,8 +1,12 @@
+// Release builds on Windows run without a console window behind the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use gpui::{
     px, size, App, AppContext, Application, Bounds, SharedString, TitlebarOptions, WindowBounds,
     WindowOptions,
 };
 
+mod captions;
 mod components;
 mod panels;
 mod shell;
@@ -32,6 +36,7 @@ fn main() {
     }
 
     Application::new().run(|cx: &mut App| {
+        shell::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
         cx.open_window(
             WindowOptions {
@@ -49,7 +54,7 @@ fn main() {
                     })
                     .detach();
 
-                    Shell::new(cx)
+                    Shell::new(window, cx)
                 })
             },
         )

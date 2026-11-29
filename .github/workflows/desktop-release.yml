@@ -1,0 +1,136 @@
+name: Desktop release
+
+# Builds the GPUI desktop app for macOS (universal: Apple silicon + Intel)
+# and Windows (x86_64) and publishes them as a GitHub release.
+# Push a tag like `desktop-v0.1.0`, or run it by hand with a tag name.
+# The builds are not code-signed or notarized yet.
+
+on:
+  push:
+    tags: ["desktop-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create, e.g. desktop-v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS (universal)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned Rust version
+        id: pins
+        run: echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release -p opencut-desktop --target aarch64-apple-darwin
+          cargo build --release -p opencut-desktop --target x86_64-apple-darwin
+
+      - name: Bundle OpenCut.app
+        run: |
+          version="${TAG#desktop-v}"
+          app="dist/OpenCut.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          lipo -create -output "$app/Contents/MacOS/opencut-desktop" \
+            target/aarch64-apple-darwin/release/opencut-desktop \
+            target/x86_64-apple-darwin/release/opencut-desktop
+          sed "s/__VERSION__/$version/g" apps/desktop/packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          # Ad-hoc signature: required for Apple silicon to launch the binary at all.
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" "dist/OpenCut-$version-macos-universal.zip"
+          hdiutil create -volname OpenCut -srcfolder "$app" -ov -format UDZO \
+            "dist/OpenCut-$version-macos-universal.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/*.zip
+            dist/*.dmg
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned Rust version
+        id: pins
+        shell: bash
+        run: echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p opencut-desktop
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = $env:TAG -replace '^desktop-v', ''
+          New-Item -ItemType Directory -Force -Path dist/OpenCut | Out-Null
+          Copy-Item target/release/opencut-desktop.exe dist/OpenCut/OpenCut.exe
+          Compress-Archive -Path dist/OpenCut/* -DestinationPath "dist/OpenCut-$version-windows-x86_64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+
+  release:
+    name: Publish release
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: OpenCut Desktop ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          files: dist/*
+          body: |
+            OpenCut desktop app, built with GPUI (100% Rust).
+
+            **New:** select several captions at once (Shift-click for a range,
+            Cmd/Ctrl-click to add or remove, Cmd/Ctrl-A for all) and change their
+            font size, color, bold, italic, background and position together.
+            Import and export `.srt` files.
+
+            **Downloads**
+            - macOS (Apple silicon + Intel): `.dmg` or `.zip`
+            - Windows 10/11 (x64): `.zip`, then run `OpenCut.exe`
+
+            These builds are not code-signed yet.
+            - macOS: right-click OpenCut.app → Open the first time, or run
+              `xattr -cr /Applications/OpenCut.app`.
+            - Windows: in the SmartScreen prompt choose "More info" → "Run anyway".

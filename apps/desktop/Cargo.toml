@@ -11,3 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 gpui = { workspace = true }
+
+[features]
+# Compile Metal shaders when the app starts instead of at build time, for
+# Macs with only the Command Line Tools (no `metal` compiler from Xcode).
+runtime-shaders = ["gpui/runtime_shaders"]
