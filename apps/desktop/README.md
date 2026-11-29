@@ -5,6 +5,16 @@ Built with [GPUI](https://www.gpui.rs).
 > [!WARNING]
 > Very early.
 
+## Projects and updates
+
+- **New / Open / Recent / Save** in the top bar (Cmd/Ctrl+N, O, S, Shift+S). Projects are `.opencut` files (readable JSON). Media are stored by absolute and project-relative path, so a folder moved with its media still opens; files that can't be found show *Missing — Locate…* in Media.
+- Unsaved work is autosaved every 30 s to the app data folder and offered back at the next launch. New/Open ask to save changes first.
+- At startup the app checks this repository's releases; when a newer `desktop-v*` exists, the top bar offers to download the installer for this platform.
+
+## Installers
+
+The release workflow builds a macOS `.dmg` (drag OpenCut onto Applications) and a Windows `…-setup.exe` (Inno Setup, per-user install without admin rights, Start menu and desktop shortcuts, `.opencut` file association, English/Portuguese), plus portable `.zip`s. The app icon comes from `brand/marks/icon.svg`, rendered into `packaging/`.
+
 ## Editing
 
 The timeline works like CapCut's:

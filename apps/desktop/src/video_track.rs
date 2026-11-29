@@ -6,12 +6,14 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::captions::Edge;
 
 pub(crate) type MediaId = u64;
 pub(crate) type ClipId = u64;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MediaAsset {
     pub id: MediaId,
     pub path: PathBuf,
@@ -19,7 +21,7 @@ pub(crate) struct MediaAsset {
     pub info: media::MediaInfo,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Clip {
     pub id: ClipId,
     pub media: MediaId,
@@ -27,12 +29,17 @@ pub(crate) struct Clip {
     pub source_start: f64,
     pub duration: f64,
     /// Sound level, 1.0 as recorded.
+    #[serde(default = "full_volume")]
     pub volume: f32,
+}
+
+fn full_volume() -> f32 {
+    1.0
 }
 
 pub(crate) type LaneId = u64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum LaneKind {
     /// Pictures laid over the main track (picture in picture, overlays).
     Video,
@@ -41,7 +48,7 @@ pub(crate) enum LaneKind {
 }
 
 /// A clip on an extra lane, placed freely in time (gaps allowed).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LaneClip {
     pub id: ClipId,
     pub media: MediaId,
@@ -66,7 +73,7 @@ impl LaneClip {
 }
 
 /// An extra track. Its clips never overlap and stay sorted by start.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Lane {
     pub id: LaneId,
     pub kind: LaneKind,
@@ -127,7 +134,7 @@ const MIN_CLIP: f64 = 0.05;
 /// Shortest clip a trim may leave, in seconds.
 const MIN_TRIM: f64 = 0.1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TransitionKind {
     Dissolve,
     FadeBlack,
@@ -153,7 +160,7 @@ impl TransitionKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Transition {
     pub kind: TransitionKind,
     /// Seconds, centered on the cut.
@@ -188,14 +195,16 @@ pub(crate) enum FramePlan {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct VideoTrack {
     media: Vec<MediaAsset>,
     clips: Vec<Clip>,
+    #[serde(skip)]
     selected: Option<ClipId>,
     /// Transitions at cuts, keyed by the clip before the cut.
     transitions: BTreeMap<ClipId, Transition>,
     /// Extra video and audio tracks, bottom to top.
+    #[serde(default)]
     lanes: Vec<Lane>,
     next_id: u64,
 }
@@ -220,6 +229,25 @@ impl VideoTrack {
 
     pub(crate) fn asset(&self, id: MediaId) -> Option<&MediaAsset> {
         self.media.iter().find(|asset| asset.id == id)
+    }
+
+    /// Points a media item at another file (it moved, or was relinked).
+    pub(crate) fn set_media_path(&mut self, id: MediaId, path: PathBuf) {
+        if let Some(asset) = self.media.iter_mut().find(|asset| asset.id == id) {
+            asset.path = path;
+        }
+    }
+
+    /// Relinks a media item to a new file, with that file's details.
+    pub(crate) fn relink(&mut self, id: MediaId, path: PathBuf, info: media::MediaInfo) {
+        if let Some(asset) = self.media.iter_mut().find(|asset| asset.id == id) {
+            asset.name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            asset.path = path;
+            asset.info = info;
+        }
     }
 
     pub(crate) fn add_media(&mut self, path: PathBuf, info: media::MediaInfo) -> MediaId {

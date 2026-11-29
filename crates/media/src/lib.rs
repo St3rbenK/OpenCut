@@ -29,7 +29,7 @@ pub fn init() {
     });
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MediaInfo {
     /// Seconds.
     pub duration: f64,
@@ -38,7 +38,7 @@ pub struct MediaInfo {
     pub has_audio: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VideoInfo {
     pub width: u32,
     pub height: u32,

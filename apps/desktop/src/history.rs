@@ -20,7 +20,7 @@ pub(crate) struct EditState {
 
 impl EditState {
     /// Same edit, ignoring what is selected.
-    fn same_content(&self, other: &Self) -> bool {
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
         self.captions.content_eq(&other.captions)
             && self.texts.content_eq(&other.texts)
             && self.video.content_eq(&other.video)

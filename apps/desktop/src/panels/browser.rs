@@ -42,6 +42,25 @@ impl Browser {
         self.import(ImportTarget::Main, cx)
     }
 
+    /// Asks where a missing media file is now.
+    fn locate(&mut self, media: crate::video_track::MediaId, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Locate".into()),
+        });
+        let project = self.project.clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = project.update(cx, |project, cx| project.relink(media, path, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
     fn import(&mut self, target: ImportTarget, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -373,6 +392,7 @@ impl Browser {
             let id = asset.id;
             let has_video = asset.info.video.is_some();
             let has_audio = asset.info.has_audio;
+            let missing = project.missing.contains(&id);
             div()
                 .flex()
                 .gap_2()
@@ -406,12 +426,20 @@ impl Browser {
                                 .child(details),
                         ),
                 )
+                .when(missing, |this| {
+                    this.child(
+                        Button::new(("locate", id), "Missing — Locate…")
+                            .size(ButtonSize::XSmall)
+                            .variant(ButtonVariant::Destructive)
+                            .on_click(cx.listener(move |this, _, _, cx| this.locate(id, cx))),
+                    )
+                })
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_0p5()
-                        .when(has_video, |this| {
+                        .when(has_video && !missing, |this| {
                             this.child(
                                 Button::new(("add-main", id), "+ Main")
                                     .size(ButtonSize::XSmall)
@@ -429,7 +457,7 @@ impl Browser {
                                     })),
                             )
                         })
-                        .when(has_audio, |this| {
+                        .when(has_audio && !missing, |this| {
                             this.child(
                                 Button::new(("add-audio", id), "+ Audio")
                                     .size(ButtonSize::XSmall)

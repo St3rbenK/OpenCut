@@ -99,6 +99,14 @@ pub(crate) struct Project {
     audio: AudioPlayer,
     export: Option<ExportProgress>,
     autocaption: Option<ExportProgress>,
+    /// The project file, once saved or opened.
+    pub file: Option<PathBuf>,
+    /// The edit as last saved (or opened), to tell unsaved changes.
+    saved: EditState,
+    /// Media whose files weren't found when the project was opened.
+    pub missing: Vec<MediaId>,
+    /// A newer release, if there is one.
+    pub update: Option<crate::update::Update>,
     /// A speech model downloading on its own, from the models list.
     model_download: Option<(Quality, ExportProgress)>,
     /// The language automatic captions listen for.
@@ -116,7 +124,7 @@ pub(crate) struct ExportProgress {
 impl Project {
     pub(crate) fn new() -> Self {
         Self {
-            captions: CaptionTrack::demo(),
+            captions: CaptionTrack::default(),
             texts: CaptionTrack::default(),
             video: VideoTrack::default(),
             selected_transition: None,
@@ -128,6 +136,14 @@ impl Project {
             audio: AudioPlayer::new(),
             export: None,
             autocaption: None,
+            file: None,
+            saved: EditState {
+                captions: CaptionTrack::default(),
+                texts: CaptionTrack::default(),
+                video: VideoTrack::default(),
+            },
+            missing: Vec::new(),
+            update: None,
             model_download: None,
             caption_language: Language::from_system(),
             caption_source: CaptionSource::All,
@@ -876,6 +892,221 @@ impl Project {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    // --- Project files -------------------------------------------------
+
+    /// Changes since the last save (or since it was opened).
+    pub(crate) fn is_dirty(&self) -> bool {
+        !self.snapshot().same_content(&self.saved)
+    }
+
+    pub(crate) fn name(&self) -> String {
+        self.file
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map_or("Untitled".to_string(), |stem| stem.to_string_lossy().into_owned())
+    }
+
+    /// Starts the background work: autosave every 30 seconds, and one
+    /// check for a newer release.
+    pub(crate) fn start_background_tasks(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                let alive = this.update(cx, |project, _| project.autosave());
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let checking = cx.background_spawn(async move { crate::update::check() });
+        cx.spawn(async move |this, cx| {
+            if let Some(update) = checking.await {
+                let _ = this.update(cx, |project, cx| {
+                    project.update = Some(update);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Keeps unsaved work in the app data folder; clears it once saved.
+    fn autosave(&mut self) {
+        let path = crate::paths::autosave_file();
+        if self.is_dirty() {
+            let _ = crate::project_file::save(&path, &self.snapshot(), self.file.as_deref());
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub(crate) fn save_to(&mut self, mut path: PathBuf, cx: &mut Context<Self>) {
+        if path.extension().is_none() {
+            path.set_extension(crate::project_file::EXTENSION);
+        }
+        match crate::project_file::save(&path, &self.snapshot(), None) {
+            Ok(()) => {
+                self.saved = self.snapshot();
+                crate::paths::remember_project(&path);
+                let _ = std::fs::remove_file(crate::paths::autosave_file());
+                self.status = Some(format!("Saved {}", path.display()).into());
+                self.file = Some(path);
+            }
+            Err(error) => self.status = Some(error.into()),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
+        match self.file.clone() {
+            Some(path) => self.save_to(path, cx),
+            None => self.save_as(cx),
+        }
+    }
+
+    pub(crate) fn save_as(&mut self, cx: &mut Context<Self>) {
+        let directory = self
+            .file
+            .as_ref()
+            .and_then(|path| path.parent().map(PathBuf::from))
+            .or_else(|| {
+                let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+                let home = PathBuf::from(home);
+                Some(["Movies", "Videos", "Documents"]
+                    .iter()
+                    .map(|name| home.join(name))
+                    .find(|dir| dir.is_dir())
+                    .unwrap_or(home))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = format!("{}.{}", self.name(), crate::project_file::EXTENSION);
+        let chosen = cx.prompt_for_new_path(&directory, Some(&name));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = chosen.await {
+                let _ = this.update(cx, |project, cx| project.save_to(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Opens a project file, replacing the current edit.
+    pub(crate) fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match crate::project_file::load(&path) {
+            Ok(loaded) => {
+                self.load(loaded.state, loaded.missing, cx);
+                self.saved = self.snapshot();
+                crate::paths::remember_project(&path);
+                self.status = Some(match self.missing.len() {
+                    0 => format!("Opened {}", path.display()).into(),
+                    n => format!("Opened; {n} media file(s) not found: locate them in Media").into(),
+                });
+                self.file = Some(path);
+            }
+            Err(error) => self.status = Some(error.into()),
+        }
+        cx.notify();
+    }
+
+    /// Brings back the autosave: the edit is unsaved again.
+    pub(crate) fn recover_autosave(&mut self, cx: &mut Context<Self>) {
+        let path = crate::paths::autosave_file();
+        match crate::project_file::load(&path) {
+            Ok(loaded) => {
+                self.load(loaded.state, loaded.missing, cx);
+                self.file = loaded.original;
+                // Compared with the saved file if there is one, else with nothing.
+                self.saved = self
+                    .file
+                    .as_ref()
+                    .and_then(|file| crate::project_file::load(file).ok())
+                    .map_or(
+                        EditState {
+                            captions: CaptionTrack::default(),
+                            texts: CaptionTrack::default(),
+                            video: VideoTrack::default(),
+                        },
+                        |saved| saved.state,
+                    );
+                self.status = Some("Recovered your unsaved changes".into());
+            }
+            Err(error) => self.status = Some(error.into()),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn new_project(&mut self, cx: &mut Context<Self>) {
+        self.load(
+            EditState {
+                captions: CaptionTrack::default(),
+                texts: CaptionTrack::default(),
+                video: VideoTrack::default(),
+            },
+            Vec::new(),
+            cx,
+        );
+        self.saved = self.snapshot();
+        self.file = None;
+        self.status = None;
+        let _ = std::fs::remove_file(crate::paths::autosave_file());
+        cx.notify();
+    }
+
+    fn load(&mut self, state: EditState, missing: Vec<MediaId>, cx: &mut Context<Self>) {
+        if self.playing {
+            self.pause(cx);
+        }
+        self.captions = state.captions;
+        self.texts = state.texts;
+        self.video = state.video;
+        self.selected_transition = None;
+        self.history = History::default();
+        self.playhead = 0.0;
+        self.missing = missing;
+        self.thumbnails.clear();
+        let assets: Vec<_> = self
+            .video
+            .media()
+            .iter()
+            .filter(|asset| asset.info.video.is_some() && !self.missing.contains(&asset.id))
+            .map(|asset| (asset.id, asset.path.clone(), asset.info.duration))
+            .collect();
+        for (id, path, duration) in assets {
+            self.load_thumbnail(id, path, duration, cx);
+        }
+        cx.notify();
+    }
+
+    /// Points a missing media item at a file the user found.
+    pub(crate) fn relink(&mut self, media: MediaId, path: PathBuf, cx: &mut Context<Self>) {
+        let probing = cx.background_spawn({
+            let path = path.clone();
+            async move { media::probe(&path) }
+        });
+        cx.spawn(async move |this, cx| {
+            let info = probing.await;
+            let _ = this.update(cx, |project, cx| match info {
+                Ok(info) => {
+                    project.checkpoint();
+                    let duration = info.duration;
+                    let has_video = info.video.is_some();
+                    project.video.relink(media, path.clone(), info);
+                    project.missing.retain(|id| *id != media);
+                    if has_video {
+                        project.load_thumbnail(media, path, duration, cx);
+                    }
+                    project.status = Some("Media found".into());
+                    cx.notify();
+                }
+                Err(error) => {
+                    project.status = Some(format!("Could not open that file: {error}").into());
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }

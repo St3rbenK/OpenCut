@@ -10,6 +10,7 @@ name = "media"
 path = "src/lib.rs"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 # Built against the FFmpeg that `setup/setup.ts` puts in `.cache/media/`;
 # point FFMPEG_DIR at it. That build has no avdevice or avfilter.
 ffmpeg-next = { version = "8.1", default-features = false, features = [

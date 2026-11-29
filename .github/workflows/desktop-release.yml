@@ -21,6 +21,8 @@ permissions:
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   CARGO_TERM_COLOR: always
+  # The version the app reports (and compares with newer releases).
+  OPENCUT_VERSION: ${{ github.event.inputs.tag || github.ref_name }}
   # whisper.cpp (automatic captions): build for any CPU of the target, not
   # just the build machine's, so the app doesn't crash on older processors.
   GGML_NATIVE: "OFF"
@@ -98,6 +100,7 @@ jobs:
             lipo -create -output "$app/Contents/Frameworks/$name" "$arm/lib/$name" "$intel/lib/$name"
           done
           cp "$arm"/COPYING.LGPLv2.1 "$arm"/LICENSE.md "$arm"/BUILD.md "$app/Contents/Resources/FFmpeg/"
+          cp apps/desktop/packaging/macos/icon.icns "$app/Contents/Resources/icon.icns"
           sed "s/__VERSION__/$version/g" apps/desktop/packaging/macos/Info.plist > "$app/Contents/Info.plist"
           # Ad-hoc signature: required for Apple silicon to launch the binary at all.
           codesign --force --sign - "$app"/Contents/Frameworks/*.dylib
@@ -106,7 +109,11 @@ jobs:
           otool -L "$binary"
           ls -la "$app/Contents/Frameworks"
           ditto -c -k --keepParent "$app" "dist/OpenCut-$version-macos-universal.zip"
-          hdiutil create -volname OpenCut -srcfolder "$app" -ov -format UDZO \
+          # The installer: open the DMG and drag OpenCut onto Applications.
+          mkdir -p dist/dmg
+          cp -R "$app" dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "OpenCut $version" -srcfolder dist/dmg -ov -format UDZO \
             "dist/OpenCut-$version-macos-universal.dmg"
 
       - uses: actions/upload-artifact@v4
@@ -166,10 +173,32 @@ jobs:
           Get-ChildItem dist/OpenCut
           Compress-Archive -Path dist/OpenCut -DestinationPath "dist/OpenCut-$version-windows-x86_64.zip"
 
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $version = $env:TAG -replace '^desktop-v', ''
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+            $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $found) {
+              choco install innosetup -y --no-progress | Out-Null
+              $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            }
+            $iscc = $found
+          } else {
+            $iscc = $iscc.Source
+          }
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$PWD\dist\OpenCut" "/DOutputDir=$PWD\dist" apps\desktop\packaging\windows\opencut.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
 
   release:
     name: Publish release
@@ -192,6 +221,8 @@ jobs:
             OpenCut desktop app, built with GPUI (100% Rust), decoding with FFmpeg.
 
             **What it does** (the timeline works like CapCut's)
+            - **Projects**: save and open `.opencut` projects, recent projects, autosave with recovery, and
+              relinking media that moved. OpenCut tells you when a new version is out.
             - Import videos and audio; they go to the end of the main track.
             - Hold and drag on the ruler to move the playhead; Space plays with sound.
             - Multiple tracks: overlay videos (picture in picture, with size and position) and audio tracks for
@@ -209,8 +240,9 @@ jobs:
             - **Export video**: an MP4 (H.264 + AAC) with transitions, text and captions burned in.
 
             **Downloads**
-            - macOS 11+ (Apple silicon + Intel): `.dmg` or `.zip`
-            - Windows 10/11 (x64): `.zip`, unzip the whole folder, then run `OpenCut.exe`
+            - macOS 11+ (Apple silicon + Intel): open the `.dmg` and drag OpenCut onto Applications
+            - Windows 10/11 (x64): run `OpenCut-…-setup.exe` (no administrator rights needed);
+              or the portable `.zip`: unzip the whole folder and run `OpenCut.exe`
 
             These builds are not code-signed yet.
             - macOS: right-click OpenCut.app → Open the first time, or run

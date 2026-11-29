@@ -146,19 +146,9 @@ impl Quality {
     }
 }
 
-/// Where downloaded models live: the platform's per-user app data folder.
+/// Where downloaded models live, in the app data folder.
 fn models_dir() -> PathBuf {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
-    let base = if cfg!(target_os = "macos") {
-        home().map(|home| home.join("Library/Application Support/OpenCut"))
-    } else if cfg!(target_os = "windows") {
-        std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("OpenCut"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(|dir| PathBuf::from(dir).join("opencut"))
-            .or_else(|| home().map(|home| home.join(".local/share/opencut")))
-    };
-    base.unwrap_or_else(std::env::temp_dir).join("models")
+    crate::paths::app_data_dir().join("models")
 }
 
 fn model_path(model: &Model) -> PathBuf {

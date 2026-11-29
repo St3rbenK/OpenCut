@@ -6,9 +6,11 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 pub(crate) type CaptionId = u64;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CaptionPosition {
     Top,
     Middle,
@@ -36,7 +38,8 @@ pub(crate) const CAPTION_COLORS: [u32; 8] = [
 pub(crate) const MIN_FONT_SIZE: f32 = 12.0;
 pub(crate) const MAX_FONT_SIZE: f32 = 96.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct CaptionStyle {
     pub font_size: f32,
     pub color: u32,
@@ -118,7 +121,7 @@ pub(crate) struct SelectionStyle {
     pub position: Shared<CaptionPosition>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Caption {
     pub id: CaptionId,
     /// Seconds from the start of the timeline.
@@ -128,6 +131,7 @@ pub(crate) struct Caption {
     pub style: CaptionStyle,
     /// Free placement as the text's center, 0..1 across and down the frame.
     /// Captions leave it empty and sit in their top/middle/bottom slot.
+    #[serde(default)]
     pub anchor: Option<(f32, f32)>,
 }
 
@@ -162,16 +166,19 @@ impl SelectMode {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct CaptionTrack {
     /// Kept sorted by start time.
     captions: Vec<Caption>,
+    #[serde(skip)]
     selected: BTreeSet<CaptionId>,
+    #[serde(skip)]
     anchor: Option<CaptionId>,
     next_id: CaptionId,
 }
 
 impl CaptionTrack {
+    #[cfg(test)]
     pub(crate) fn demo() -> Self {
         let mut track = Self::default();
         let lines = [
