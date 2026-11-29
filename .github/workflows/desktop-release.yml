@@ -223,6 +223,9 @@ jobs:
             **What it does** (the timeline works like CapCut's)
             - **Projects**: save and open `.opencut` projects, recent projects, autosave with recovery, and
               relinking media that moved. OpenCut tells you when a new version is out.
+            - **Format**: 16:9, 9:16 (TikTok/Reels/Shorts), 1:1, 4:5, 4:3 or original; clips fit or fill the frame.
+            - **Export window**: resolution up to 4K, frame rate, quality, and the expected file size.
+            - **Snap** and **waveforms** on the timeline.
             - Import videos and audio; they go to the end of the main track.
             - Hold and drag on the ruler to move the playhead; Space plays with sound.
             - Multiple tracks: overlay videos (picture in picture, with size and position) and audio tracks for

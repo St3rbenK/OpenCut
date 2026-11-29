@@ -82,6 +82,9 @@ impl TextPreset {
     }
 }
 
+/// Waveform resolution: peaks per second of sound.
+pub(crate) const PEAKS_PER_SECOND: u32 = 50;
+
 pub(crate) struct Project {
     pub captions: CaptionTrack,
     /// Free-standing text items (titles, labels), placed anywhere.
@@ -92,6 +95,8 @@ pub(crate) struct Project {
     /// Seconds.
     pub playhead: f64,
     pub thumbnails: HashMap<MediaId, Arc<RenderImage>>,
+    /// Sound outlines for drawing waveforms, `PEAKS_PER_SECOND` per second.
+    pub waveforms: HashMap<MediaId, Arc<Vec<f32>>>,
     pub status: Option<SharedString>,
     /// Bumped on every play and pause, so a stale playback loop stops.
     playback: u64,
@@ -134,6 +139,7 @@ impl Project {
             selected_transition: None,
             playhead: 0.0,
             thumbnails: HashMap::new(),
+            waveforms: HashMap::new(),
             status: None,
             playback: 0,
             playing: false,
@@ -559,7 +565,6 @@ impl Project {
                     match info {
                         Ok(info) => {
                             let has_video = info.video.is_some();
-                            let duration = info.duration;
                             let id = project.video.add_media(path.clone(), info);
                             let at = project.playhead;
                             match (has_video, target) {
@@ -570,9 +575,7 @@ impl Project {
                                     project.video.add_to_lane(LaneKind::Audio, id, at);
                                 }
                             }
-                            if has_video {
-                                project.load_thumbnail(id, path, duration, cx);
-                            }
+                            project.load_previews(id, path, cx);
                             imported += 1;
                         }
                         Err(error) => failed.push(format!(
@@ -590,6 +593,30 @@ impl Project {
             });
         })
         .detach();
+    }
+
+    /// The thumbnail and waveform for a media item, made in the background.
+    fn load_previews(&mut self, id: MediaId, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(asset) = self.video.asset(id) else {
+            return;
+        };
+        let (has_video, has_audio, duration) =
+            (asset.info.video.is_some(), asset.info.has_audio, asset.info.duration);
+        if has_video {
+            self.load_thumbnail(id, path.clone(), duration, cx);
+        }
+        if has_audio {
+            let reading = cx.background_spawn(async move { media::peaks(&path, PEAKS_PER_SECOND).ok() });
+            cx.spawn(async move |this, cx| {
+                if let Some(peaks) = reading.await {
+                    let _ = this.update(cx, |project, cx| {
+                        project.waveforms.insert(id, Arc::new(peaks));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn load_thumbnail(&mut self, id: MediaId, path: PathBuf, duration: f64, cx: &mut Context<Self>) {
@@ -1088,15 +1115,16 @@ impl Project {
         self.playhead = 0.0;
         self.missing = missing;
         self.thumbnails.clear();
+        self.waveforms.clear();
         let assets: Vec<_> = self
             .video
             .media()
             .iter()
-            .filter(|asset| asset.info.video.is_some() && !self.missing.contains(&asset.id))
-            .map(|asset| (asset.id, asset.path.clone(), asset.info.duration))
+            .filter(|asset| !self.missing.contains(&asset.id))
+            .map(|asset| (asset.id, asset.path.clone()))
             .collect();
-        for (id, path, duration) in assets {
-            self.load_thumbnail(id, path, duration, cx);
+        for (id, path) in assets {
+            self.load_previews(id, path, cx);
         }
         cx.notify();
     }
@@ -1112,13 +1140,9 @@ impl Project {
             let _ = this.update(cx, |project, cx| match info {
                 Ok(info) => {
                     project.checkpoint();
-                    let duration = info.duration;
-                    let has_video = info.video.is_some();
                     project.video.relink(media, path.clone(), info);
                     project.missing.retain(|id| *id != media);
-                    if has_video {
-                        project.load_thumbnail(media, path, duration, cx);
-                    }
+                    project.load_previews(media, path, cx);
                     project.status = Some("Media found".into());
                     cx.notify();
                 }

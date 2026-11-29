@@ -21,6 +21,9 @@ The timeline works like CapCut's:
 
 - **Media → Import media** adds videos or audio to the library and the end of the main video track (files passed on the command line open too).
 - **Tracks**: besides the main track, any number of **overlay** tracks (videos laid over the main one, with size and corner position in the inspector) and **audio** tracks (music, narration). *♪ Add music / audio* and sound-only imports land on an audio track at the playhead; *+ Overlay* / *+ Audio* on a media item put it there too. A clip that would overlap opens a new track. Each clip has a volume (0–200%), each extra track a mute button, and everything is mixed in playback, export and auto captions.
+- **Format** (under the preview): Original, 16:9, 9:16, 1:1, 4:5 or 4:3. Each main-track clip can **Fit** (bars) or **Fill** (cropped) the frame, in the inspector.
+- **Snap** (🧲 in the timeline toolbar, on by default): while dragging, clips, captions, texts, trims and the playhead stick to the start, the playhead and other items' edges; a yellow line shows where.
+- **Waveforms** show inside audio clips and along the bottom of main-track clips with sound.
 - **Ruler**: hold the mouse on the time numbers and drag to move the playhead. **Space** plays with sound; ←/→ move 1 s (Shift: 0.1 s).
 - **Move**: drag a clip to reorder it on the main track (it stays gap-free); drag captions or text to move them in time. Several selected captions move together.
 - **Trim**: select a clip, caption or text and drag its edges.
@@ -30,7 +33,7 @@ The timeline works like CapCut's:
 - **Zoom**: the −/+ buttons or Cmd/Ctrl + scroll; the tracks scroll sideways.
 - **Undo / redo**: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z (or Ctrl+Y), also in the timeline toolbar. A drag or a burst of typing is one step.
 - **Auto captions** (Captions tab): choose what to *listen to*, like Kdenlive's speech-to-text: all tracks as you hear them, the main track, one overlay or audio track (heard even if muted), or the selected clip. Only captions in that stretch of the timeline are replaced. It transcribes the speech into timed captions with [whisper.cpp](https://github.com/ggml-org/whisper.cpp), on this computer. Pick the spoken language (30 listed, or Auto) and a model: Faster (base, 82 MB), Better (small, 264 MB) or Best (medium, 539 MB). Each model knows every language; the models list has a Download button for the ones not on this computer yet. Models are downloaded once into the app data folder and checked by SHA-256. The result replaces the captions as one undoable step. The test that runs a real model is ignored by default: `OPENCUT_SPEECH_FIXTURE=clip.mp4 cargo test -p opencut-desktop -- --ignored transcribes`. Build it with `GGML_NATIVE=OFF` for binaries that run on other machines.
-- **Export video** renders the timeline to an MP4 with transitions, text and captions burned in: H.264 from the system encoder (VideoToolbox on macOS, Media Foundation on Windows), falling back to MPEG-4 where there is none, and AAC sound. Size and frame rate follow the first clip, up to 1080p.
+- **Export video** opens the export window: resolution (720p, 1080p, 2K, 4K or the video's own), frame rate, quality, and the expected file size. It renders the timeline to an MP4 with transitions, text and captions burned in: H.264 from the system encoder (VideoToolbox on macOS, Media Foundation on Windows), falling back to MPEG-4 where there is none, and AAC sound. Size and frame rate follow the first clip, up to 1080p.
 
 ## Captions
 

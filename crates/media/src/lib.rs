@@ -87,6 +87,30 @@ pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
     })
 }
 
+/// The loudness outline of a file's sound: the peak level (0..1) of each
+/// `1/per_second` of a second, for drawing waveforms.
+pub fn peaks(path: &Path, per_second: u32) -> Result<Vec<f32>, Error> {
+    const RATE: u32 = 8_000;
+    let mut decoder = AudioDecoder::open(path, RATE)?;
+    let bucket = (RATE / per_second.max(1)).max(1) as usize;
+    let mut peaks = Vec::new();
+    let (mut peak, mut count) = (0.0f32, 0usize);
+    while let Some(samples) = decoder.next_samples()? {
+        for frame in samples.chunks_exact(2) {
+            peak = peak.max(frame[0].abs().max(frame[1].abs()));
+            count += 1;
+            if count == bucket {
+                peaks.push(peak.min(1.0));
+                (peak, count) = (0.0, 0);
+            }
+        }
+    }
+    if count > 0 {
+        peaks.push(peak.min(1.0));
+    }
+    Ok(peaks)
+}
+
 /// Seconds of a stream's own start, which timestamps are measured from.
 fn stream_start(stream: &ffmpeg::format::stream::Stream) -> f64 {
     let start = stream.start_time();

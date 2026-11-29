@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, Entity, FocusHandle, Hsla, MouseButton,
@@ -22,6 +23,46 @@ const CAPTION_HEIGHT: f32 = 30.;
 const LANE_HEIGHT: f32 = 40.;
 const HANDLE_WIDTH: f32 = 7.;
 const MAX_ZOOM: f32 = 40.;
+/// How close, on screen, an edge must come to snap.
+const SNAP_PIXELS: f32 = 8.;
+
+/// Draws a sound outline: `peaks` (PEAKS_PER_SECOND per second of media)
+/// for `source_start..source_start + duration`, filling the element.
+fn waveform(peaks: Arc<Vec<f32>>, source_start: f64, duration: f64, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let width = bounds.size.width / px(1.);
+            let height = bounds.size.height / px(1.);
+            let step = 2.0f32;
+            let columns = (width / step).floor().max(1.0) as usize;
+            let per_second = crate::project::PEAKS_PER_SECOND as f64;
+            for column in 0..columns {
+                let from = source_start + duration * column as f64 / columns as f64;
+                let to = source_start + duration * (column + 1) as f64 / columns as f64;
+                let first = (from * per_second) as usize;
+                let last = ((to * per_second) as usize).max(first + 1).min(peaks.len());
+                if first >= last {
+                    continue;
+                }
+                let peak = peaks[first..last].iter().copied().fold(0.0f32, f32::max);
+                let bar = (peak * height * 0.95).max(1.0);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(
+                        gpui::point(
+                            bounds.origin.x + px(column as f32 * step),
+                            bounds.origin.y + px((height - bar) / 2.0),
+                        ),
+                        gpui::size(px(step - 0.5), px(bar)),
+                    ),
+                    color,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DragKind {
@@ -60,6 +101,10 @@ pub(crate) struct Timeline {
     scroll: ScrollHandle,
     zoom: f32,
     drag: Option<Drag>,
+    /// Edges stick together while dragging (CapCut's magnet).
+    snapping: bool,
+    /// Where the current drag snapped, drawn as a guide line.
+    snap_line: Option<f64>,
 }
 
 impl Timeline {
@@ -72,6 +117,8 @@ impl Timeline {
             scroll: ScrollHandle::new(),
             zoom: 1.0,
             drag: None,
+            snapping: true,
+            snap_line: None,
         }
     }
 
@@ -177,6 +224,7 @@ impl Timeline {
         // Each step sets the absolute result from where the drag began, so
         // clamping never makes the item drift from the mouse.
         let target = drag.start_value + drag.moved;
+        let (time, target) = self.snapped(drag.kind, drag.span, time, target, cx);
         self.project.update(cx, |project, cx| match drag.kind {
             DragKind::Playhead => project.seek(time, cx),
             DragKind::MoveClip(_) => cx.notify(),
@@ -226,7 +274,115 @@ impl Timeline {
         cx.notify();
     }
 
+    /// Where an item may snap: the start, the playhead, and the edges of
+    /// every clip, caption and text that isn't being dragged.
+    fn snap_points(&self, kind: DragKind, project: &Project) -> Vec<f64> {
+        let mut points = vec![0.0];
+        if kind != DragKind::Playhead {
+            points.push(project.playhead);
+        }
+        let mut main_end = 0.0;
+        for placed in project.video.placed() {
+            if !matches!(kind, DragKind::TrimClip(id, _) if id == placed.clip.id) {
+                points.push(placed.start);
+            }
+            main_end = placed.end();
+        }
+        points.push(main_end);
+        for lane in project.video.lanes() {
+            for clip in &lane.clips {
+                let dragged = matches!(kind, DragKind::MoveLaneClip(id) | DragKind::TrimLaneClip(id, _) if id == clip.id);
+                if !dragged {
+                    points.extend([clip.start, clip.end()]);
+                }
+            }
+        }
+        for which in [TextTrack::Captions, TextTrack::Texts] {
+            let track = project.track(which);
+            for item in track.captions() {
+                let dragged = match kind {
+                    DragKind::MoveItems(moving) => moving == which && track.is_selected(item.id),
+                    DragKind::TrimItem(trimming, id, _) => trimming == which && id == item.id,
+                    _ => false,
+                };
+                if !dragged {
+                    points.extend([item.start, item.end]);
+                }
+            }
+        }
+        points
+    }
+
+    /// Nudges a drag onto a nearby edge. `time` is the mouse's time (the
+    /// playhead), `target` the dragged value; returns both, adjusted.
+    fn snapped(&mut self, kind: DragKind, span: f64, time: f64, target: f64, cx: &mut Context<Self>) -> (f64, f64) {
+        self.snap_line = None;
+        if !self.snapping {
+            return (time, target);
+        }
+        let project = self.project.read(cx);
+        let threshold = self.seconds_between(px(0.), px(SNAP_PIXELS), span);
+        let points = self.snap_points(kind, project);
+        // The closest point within reach of any of `edges`: (point, shift).
+        let closest = |edges: &[f64]| {
+            edges
+                .iter()
+                .flat_map(|edge| points.iter().map(move |point| (*point, point - edge)))
+                .filter(|(_, shift)| shift.abs() <= threshold)
+                .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        };
+        let (time, target, line) = match kind {
+            DragKind::Playhead => match closest(&[time]) {
+                Some((point, _)) => (point, target, Some(point)),
+                None => (time, target, None),
+            },
+            DragKind::MoveItems(which) => {
+                let track = project.track(which);
+                let first = track.selected_captions().map(|i| i.start).fold(f64::INFINITY, f64::min);
+                let last = track.selected_captions().map(|i| i.end).fold(0.0, f64::max);
+                let length = if first.is_finite() { last - first } else { 0.0 };
+                match closest(&[target, target + length]) {
+                    Some((point, shift)) => (time, target + shift, Some(point)),
+                    None => (time, target, None),
+                }
+            }
+            DragKind::MoveLaneClip(id) => {
+                let length = project.video.lane_clip(id).map_or(0.0, |(_, c)| c.duration);
+                match closest(&[target, target + length]) {
+                    Some((point, shift)) => (time, target + shift, Some(point)),
+                    None => (time, target, None),
+                }
+            }
+            DragKind::TrimItem(..) | DragKind::TrimLaneClip(_, Edge::Start) => match closest(&[target]) {
+                Some((point, _)) => (time, point, Some(point)),
+                None => (time, target, None),
+            },
+            DragKind::TrimLaneClip(id, Edge::End) => {
+                let start = project.video.lane_clip(id).map_or(0.0, |(_, c)| c.start);
+                match closest(&[start + target]) {
+                    Some((point, _)) => (time, point - start, Some(point)),
+                    None => (time, target, None),
+                }
+            }
+            DragKind::TrimClip(id, Edge::End) => {
+                let start = project
+                    .video
+                    .placed()
+                    .find(|p| p.clip.id == id)
+                    .map_or(0.0, |p| p.start);
+                match closest(&[start + target]) {
+                    Some((point, _)) => (time, point - start, Some(point)),
+                    None => (time, target, None),
+                }
+            }
+            DragKind::TrimClip(_, Edge::Start) | DragKind::MoveClip(_) => (time, target, None),
+        };
+        self.snap_line = line;
+        (time, target)
+    }
+
     fn finish(&mut self, cx: &mut Context<Self>) {
+        self.snap_line = None;
         let Some(drag) = self.drag.take() else {
             return;
         };
@@ -418,14 +574,16 @@ impl Timeline {
                 let thumbnail = (lane.kind == LaneKind::Video)
                     .then(|| project.thumbnails.get(&clip.media).cloned())
                     .flatten();
-                (clip.id, clip.start, clip.duration, clip.volume, name, thumbnail)
+                let peaks = project.waveforms.get(&clip.media).cloned();
+                (clip.id, clip.start, clip.duration, clip.volume, name, thumbnail, clip.source_start, peaks)
             })
             .collect();
         let lane_id = lane.id;
+        let kind = lane.kind;
 
         let blocks: Vec<AnyElement> = clips
             .into_iter()
-            .map(|(id, start, duration, volume, name, thumbnail)| {
+            .map(|(id, start, duration, volume, name, thumbnail, source_start, peaks)| {
                 let is_selected = selected == Some(id);
                 let handles = is_selected.then(|| {
                     self.handles(
@@ -458,6 +616,9 @@ impl Timeline {
                     .cursor(CursorStyle::OpenHand)
                     .bg(color.opacity(if muted { 0.2 } else { 0.5 }))
                     .border_color(if is_selected { gpui::white() } else { color.opacity(0.8) })
+                    .when_some(peaks.filter(|_| kind == LaneKind::Audio), |this, peaks| {
+                        this.child(waveform(peaks, source_start, duration, gpui::white().opacity(0.35)))
+                    })
                     .when_some(thumbnail, |this, image| {
                         this.child(
                             gpui::img(image)
@@ -517,6 +678,8 @@ impl Timeline {
             name: String,
             thumbnail: Option<std::sync::Arc<gpui::RenderImage>>,
             has_transition: bool,
+            source_start: f64,
+            peaks: Option<Arc<Vec<f32>>>,
         }
         let clips: Vec<ClipView> = project
             .video
@@ -532,6 +695,10 @@ impl Timeline {
                     .unwrap_or_default(),
                 thumbnail: project.thumbnails.get(&placed.clip.media).cloned(),
                 has_transition: project.video.transition_after(placed.clip.id).is_some(),
+                source_start: placed.clip.source_start,
+                peaks: (placed.clip.volume > 0.0)
+                    .then(|| project.waveforms.get(&placed.clip.media).cloned())
+                    .flatten(),
             })
             .collect();
         let count = clips.len();
@@ -587,6 +754,18 @@ impl Timeline {
                         )
                     })
                     .child(div().px_1().truncate().child(clip.name.clone()))
+                    .when_some(clip.peaks.clone(), |this, peaks| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(16.))
+                                .bg(gpui::black().opacity(0.25))
+                                .child(waveform(peaks, clip.source_start, clip.duration, gpui::white().opacity(0.45))),
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -828,6 +1007,15 @@ impl Render for Timeline {
                             .variant(ButtonVariant::Outline)
                             .on_click(on_project(&self.project, |project, cx| project.delete_selected(cx))),
                     )
+                    .child(
+                        Button::new("snap", "🧲 Snap")
+                            .size(ButtonSize::Small)
+                            .variant(if self.snapping { ButtonVariant::Secondary } else { ButtonVariant::Ghost })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.snapping = !this.snapping;
+                                cx.notify();
+                            })),
+                    )
                     .child(div().w(px(12.)))
                     .child(
                         Button::new("zoom-out", "−")
@@ -979,6 +1167,17 @@ impl Render for Timeline {
                                     .child(video_lane)
                                     .children(audio_rows)
                                     .child(caption_lane)
+                                    .when_some(self.snap_line, |this, line| {
+                                        this.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(fraction(line))
+                                                .w(px(1.))
+                                                .bg(gpui::yellow()),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .absolute()

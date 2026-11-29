@@ -77,3 +77,11 @@ fn audio_decodes_from_any_time() {
     assert!(peak > 0.05, "the tone should be audible: {peak}");
 }
 
+
+#[test]
+fn peaks_outline_the_sound() {
+    let peaks = media::peaks(&fixture(), 50).unwrap();
+    assert!((peaks.len() as f64 / 50.0 - 3.0).abs() < 0.1, "{}", peaks.len());
+    let loud = peaks.iter().filter(|p| **p > 0.05).count();
+    assert!(loud > peaks.len() * 9 / 10, "the tone plays throughout");
+}
