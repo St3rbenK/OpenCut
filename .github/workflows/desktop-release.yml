@@ -211,6 +211,10 @@ jobs:
           merge-multiple: true
 
       - uses: softprops/action-gh-release@v2
+        id: publish
+        # GitHub sometimes answers 403 here despite contents: write; the
+        # step below retries with the gh CLI.
+        continue-on-error: true
         with:
           tag_name: ${{ env.TAG }}
           name: OpenCut Desktop ${{ env.TAG }}
@@ -253,3 +257,21 @@ jobs:
             - Windows: in the SmartScreen prompt choose "More info" → "Run anyway".
 
             FFmpeg is included under the LGPL 2.1 (licence and build recipe in the app's FFmpeg folder).
+
+      - name: Retry publishing with the gh CLI
+        if: steps.publish.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "OpenCut desktop app, built with GPUI (100% Rust). See the README for what's new." > notes.md
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber && exit 0
+            else
+              gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+                --title "OpenCut Desktop $TAG" --notes-file notes.md && exit 0
+            fi
+            echo "attempt $attempt failed; retrying in $((attempt * 30)) s"
+            sleep $((attempt * 30))
+          done
+          exit 1
