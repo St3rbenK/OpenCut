@@ -113,7 +113,7 @@ fn run(
         let time = index as f64 / fps;
 
         // The clips (with any transition), then captions and text on top.
-        let mut canvas = decoders.render(&job.video.frame_plan(time));
+        let mut canvas = decoders.render_with(&job.video.frame_plan(time), &job.video.overlays(time));
         painter.draw(
             &mut canvas,
             width,
@@ -290,6 +290,66 @@ mod tests {
             .filter(|p| p[1] > 150 && p[0] < 120 && p[2] < 120)
             .count();
         assert!(green_pixels > 20, "{green_pixels}");
+        let _ = std::fs::remove_file(out);
+    }
+
+    /// Blue on the main track (muted), a red overlay at half size in the
+    /// top-right corner, and the tone from an audio lane.
+    #[test]
+    fn exports_overlays_and_audio_lanes() {
+        use crate::video_track::LaneKind;
+
+        let path = fixture();
+        let info = media::probe(&path).unwrap();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path, info);
+        let main = video.append(id).unwrap();
+        // Keep only the blue second on the main track, muted.
+        video.trim(main, crate::captions::Edge::Start, 2.0);
+        video.set_volume(main, 0.0);
+        // The red first second as an overlay, half size, top right.
+        let overlay = video.add_to_lane(LaneKind::Video, id, 0.0).unwrap();
+        video.trim_lane_clip(overlay, crate::captions::Edge::End, -2.0);
+        video.set_overlay_layout(overlay, 0.5, (1.0, 0.0));
+        video.set_volume(overlay, 0.0);
+        // The tone on an audio lane.
+        let music = video.add_to_lane(LaneKind::Audio, id, 0.0).unwrap();
+        video.trim_lane_clip(music, crate::captions::Edge::End, -2.0);
+        assert!((video.duration() - 1.0).abs() < 1e-6);
+
+        let out = std::env::temp_dir().join(format!("opencut-lanes-{}.mp4", std::process::id()));
+        let job = ExportJob {
+            duration: video.duration(),
+            video,
+            captions: CaptionTrack::default(),
+            texts: CaptionTrack::default(),
+        };
+        let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
+        loop {
+            match events.recv().unwrap() {
+                ExportEvent::Done { .. } => break,
+                ExportEvent::Failed(error) => panic!("{error}"),
+                ExportEvent::Progress(_) => {}
+            }
+        }
+
+        let mut decoder = media::VideoDecoder::open(&out, 160, 90).unwrap();
+        let frame = decoder.frame_at(0.5).unwrap().unwrap();
+        let pixel = |x: u32, y: u32| {
+            let i = ((y * frame.width + x) * 4) as usize;
+            (frame.bgra[i + 2], frame.bgra[i + 1], frame.bgra[i])
+        };
+        let (r, _, b) = pixel(140, 10);
+        assert!(r > 150 && b < 80, "overlay corner should be red: {r} {b}");
+        let (r, _, b) = pixel(20, 80);
+        assert!(b > 150 && r < 80, "main track should show blue: {r} {b}");
+
+        let mut sound = media::AudioDecoder::open(&out, 48_000).unwrap();
+        let mut peak = 0.0f32;
+        while let Some(samples) = sound.next_samples().unwrap() {
+            peak = samples.iter().fold(peak, |p, s| p.max(s.abs()));
+        }
+        assert!(peak > 0.05, "the audio lane should be heard: {peak}");
         let _ = std::fs::remove_file(out);
     }
 }

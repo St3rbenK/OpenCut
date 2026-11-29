@@ -14,7 +14,16 @@ use crate::captions::{CaptionId, CaptionStyle, CaptionTrack, Edge, SelectMode};
 use crate::export::{ExportEvent, ExportJob};
 use crate::history::{EditState, History};
 use crate::frames::to_render_image;
-use crate::video_track::{ClipId, MediaId, Transition, TransitionKind, VideoTrack, DEFAULT_TRANSITION};
+use crate::video_track::{
+    ClipId, DEFAULT_TRANSITION, LaneId, LaneKind, MediaId, Transition, TransitionKind, VideoTrack,
+};
+
+/// Where imported videos go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportTarget {
+    Main,
+    Audio,
+}
 
 /// Which captions-like track an item belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +98,8 @@ pub(crate) struct Project {
     audio: AudioPlayer,
     export: Option<ExportProgress>,
     autocaption: Option<ExportProgress>,
+    /// A speech model downloading on its own, from the models list.
+    model_download: Option<(Quality, ExportProgress)>,
     /// The language automatic captions listen for.
     pub caption_language: Language,
     history: History,
@@ -114,6 +125,7 @@ impl Project {
             audio: AudioPlayer::new(),
             export: None,
             autocaption: None,
+            model_download: None,
             caption_language: Language::from_system(),
             history: History::default(),
         }
@@ -413,6 +425,11 @@ impl Project {
 
     pub(crate) fn split_at_playhead(&mut self, cx: &mut Context<Self>) {
         self.checkpoint();
+        // A selected clip on an extra lane splits; otherwise the main track.
+        if let Some(clip) = self.video.selected_lane_clip_at(self.playhead) {
+            self.video.split_lane_clip(clip, self.playhead);
+            return cx.notify();
+        }
         if self.video.split_at(self.playhead).is_some() {
             self.captions.clear_selection();
         }
@@ -442,9 +459,59 @@ impl Project {
         cx.notify();
     }
 
+    /// Puts media on an overlay or audio lane at the playhead.
+    pub(crate) fn add_to_lane(&mut self, kind: LaneKind, media: MediaId, cx: &mut Context<Self>) {
+        self.checkpoint();
+        self.clear_selection(cx);
+        let at = self.playhead;
+        self.video.add_to_lane(kind, media, at);
+        cx.notify();
+    }
+
+    pub(crate) fn set_volume(&mut self, clip: ClipId, volume: f32, cx: &mut Context<Self>) {
+        self.checkpoint_coalesced(format!("volume-{clip}"));
+        self.video.set_volume(clip, volume);
+        if self.playing {
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_overlay_layout(&mut self, clip: ClipId, scale: f32, position: (f32, f32), cx: &mut Context<Self>) {
+        self.checkpoint_coalesced(format!("layout-{clip}"));
+        self.video.set_overlay_layout(clip, scale, position);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_lane_mute(&mut self, lane: LaneId, cx: &mut Context<Self>) {
+        self.checkpoint();
+        self.video.toggle_lane_mute(lane);
+        if self.playing {
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn move_lane_clip(&mut self, clip: ClipId, start: f64, cx: &mut Context<Self>) {
+        self.video.move_lane_clip(clip, start);
+        cx.notify();
+    }
+
+    pub(crate) fn trim_lane_clip(&mut self, clip: ClipId, edge: Edge, delta: f64, cx: &mut Context<Self>) {
+        self.video.trim_lane_clip(clip, edge, delta);
+        cx.notify();
+    }
+
     /// Reads each file in the background, then adds it to the media
     /// library and the end of the video track.
     pub(crate) fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.import_to(paths, ImportTarget::Main, cx)
+    }
+
+    /// Imports files: videos go to `target` (the end of the main track, or
+    /// an audio lane for their sound); sound-only files always go to an
+    /// audio lane at the playhead, like music in CapCut.
+    pub(crate) fn import_to(&mut self, paths: Vec<PathBuf>, target: ImportTarget, cx: &mut Context<Self>) {
         self.status = Some(format!("Importing {} file(s)…", paths.len()).into());
         cx.notify();
         let probing = cx.background_spawn(async move {
@@ -468,7 +535,15 @@ impl Project {
                             let has_video = info.video.is_some();
                             let duration = info.duration;
                             let id = project.video.add_media(path.clone(), info);
-                            project.video.append(id);
+                            let at = project.playhead;
+                            match (has_video, target) {
+                                (true, ImportTarget::Main) => {
+                                    project.video.append(id);
+                                }
+                                (false, _) | (true, ImportTarget::Audio) => {
+                                    project.video.add_to_lane(LaneKind::Audio, id, at);
+                                }
+                            }
                             if has_video {
                                 project.load_thumbnail(id, path, duration, cx);
                             }
@@ -675,6 +750,56 @@ impl Project {
                                 job.fraction = fraction;
                             }
                         }
+                    }
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The model downloading from the models list, and how far along.
+    pub(crate) fn model_download(&self) -> Option<(Quality, f32)> {
+        self.model_download.as_ref().map(|(quality, job)| (*quality, job.fraction))
+    }
+
+    pub(crate) fn cancel_model_download(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, job)) = &self.model_download {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn download_model(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        if self.model_download.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let events = autocaption::spawn_download(quality, cancel.clone());
+        self.model_download = Some((quality, ExportProgress { fraction: 0.0, cancel }));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                let finished = matches!(event, autocaption::Event::Done(_) | autocaption::Event::Failed(_));
+                let _ = this.update(cx, |project, cx| {
+                    match event {
+                        autocaption::Event::Downloading(fraction) => {
+                            if let Some((_, job)) = &mut project.model_download {
+                                job.fraction = fraction;
+                            }
+                        }
+                        autocaption::Event::Done(_) => {
+                            project.model_download = None;
+                            project.status = Some(format!("{} speech model ready", quality.label()).into());
+                        }
+                        autocaption::Event::Failed(error) => {
+                            project.model_download = None;
+                            project.status = Some(error.into());
+                        }
+                        _ => {}
                     }
                     cx.notify();
                 });

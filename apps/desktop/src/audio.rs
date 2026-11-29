@@ -10,7 +10,7 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 
-use crate::video_track::AudioSegment;
+use crate::video_track::AudioSource;
 
 struct Shared {
     /// Interleaved stereo samples waiting to be played.
@@ -59,7 +59,7 @@ impl AudioPlayer {
         self.shared.queue.lock().unwrap().clear();
     }
 
-    pub(crate) fn play(&self, plan: Vec<AudioSegment>) {
+    pub(crate) fn play(&self, plan: Vec<AudioSource>) {
         self.stop();
         let Some(rate) = self.rate else {
             return;
@@ -72,59 +72,113 @@ impl AudioPlayer {
     }
 }
 
-/// Reads a track's sound in order, segment by segment, with silence where
-/// a clip has no audio or its file ends early.
+/// Frames (stereo sample pairs) mixed per chunk.
+const CHUNK_FRAMES: u64 = 2048;
+
+/// One source while mixing: where it sits, in frames, and its decoder.
+struct Voice {
+    source: AudioSource,
+    start: u64,
+    end: u64,
+    decoder: Option<media::AudioDecoder>,
+    opened: bool,
+    /// Decoded samples not mixed yet (interleaved stereo).
+    pending: VecDeque<f32>,
+}
+
+/// Mixes every sound on the timeline: each source decoded from its place
+/// in time, scaled by its volume, and summed. Silence where nothing plays.
 pub(crate) struct TrackAudio {
     rate: u32,
-    plan: std::collections::VecDeque<AudioSegment>,
-    current: Option<(Option<media::AudioDecoder>, usize)>,
+    voices: Vec<Voice>,
+    /// Frames mixed so far.
+    position: u64,
+    end: u64,
 }
 
 impl TrackAudio {
-    pub(crate) fn new(plan: Vec<AudioSegment>, rate: u32) -> Self {
+    pub(crate) fn new(plan: Vec<AudioSource>, rate: u32) -> Self {
+        let frames = |seconds: f64| (seconds.max(0.0) * rate as f64).round() as u64;
+        let voices: Vec<Voice> = plan
+            .into_iter()
+            .map(|source| {
+                let start = frames(source.start);
+                let end = start + frames(source.duration);
+                Voice {
+                    source,
+                    start,
+                    end,
+                    decoder: None,
+                    opened: false,
+                    pending: VecDeque::new(),
+                }
+            })
+            .collect();
+        let end = voices.iter().map(|voice| voice.end).max().unwrap_or(0);
         Self {
             rate,
-            plan: plan.into(),
-            current: None,
+            voices,
+            position: 0,
+            end,
         }
     }
 
     /// The next stretch of interleaved stereo samples, or `None` at the end.
     pub(crate) fn next_chunk(&mut self) -> Option<Vec<f32>> {
-        loop {
-            if self.current.as_ref().is_none_or(|(_, remaining)| *remaining == 0) {
-                let segment = self.plan.pop_front()?;
-                let decoder = segment
-                    .has_audio
-                    .then(|| media::AudioDecoder::open(&segment.path, self.rate).ok())
-                    .flatten()
-                    .and_then(|mut decoder| {
-                        decoder.seek(segment.source_start).ok()?;
-                        Some(decoder)
-                    });
-                let samples = (segment.duration * self.rate as f64).round() as usize * 2;
-                self.current = Some((decoder, samples));
+        if self.position >= self.end {
+            return None;
+        }
+        let from = self.position;
+        let to = (from + CHUNK_FRAMES).min(self.end);
+        let mut mix = vec![0.0f32; ((to - from) * 2) as usize];
+        for voice in &mut self.voices {
+            if voice.end <= from || voice.start >= to || !voice.source.has_audio {
                 continue;
             }
-            let (decoder, remaining) = self.current.as_mut().expect("checked above");
-            let mut chunk = match decoder.as_mut().map(|d| d.next_samples()) {
-                Some(Ok(Some(samples))) => samples,
-                _ => {
-                    *decoder = None;
-                    vec![0.0; (*remaining).min(4096)]
+            let begin = voice.start.max(from);
+            let finish = voice.end.min(to);
+            if !voice.opened {
+                voice.opened = true;
+                // Joining partway (playback started inside this clip).
+                let skip = (begin - voice.start) as f64 / self.rate as f64;
+                voice.decoder = media::AudioDecoder::open(&voice.source.path, self.rate)
+                    .ok()
+                    .and_then(|mut decoder| {
+                        decoder.seek(voice.source.source_start + skip).ok()?;
+                        Some(decoder)
+                    });
+            }
+            let wanted = ((finish - begin) * 2) as usize;
+            while voice.pending.len() < wanted {
+                match voice.decoder.as_mut().map(|decoder| decoder.next_samples()) {
+                    Some(Ok(Some(samples))) => voice.pending.extend(samples),
+                    // The file ended early or can't be read: silence.
+                    _ => {
+                        voice.decoder = None;
+                        voice.pending.resize(wanted, 0.0);
+                    }
                 }
-            };
-            chunk.truncate(*remaining);
-            *remaining -= chunk.len();
-            if !chunk.is_empty() {
-                return Some(chunk);
+            }
+            let offset = ((begin - from) * 2) as usize;
+            let volume = voice.source.volume;
+            for (slot, sample) in mix[offset..offset + wanted].iter_mut().zip(voice.pending.drain(..wanted)) {
+                *slot += sample * volume;
+            }
+            if voice.end <= to {
+                voice.decoder = None;
+                voice.pending = VecDeque::new();
             }
         }
+        for sample in &mut mix {
+            *sample = sample.clamp(-1.0, 1.0);
+        }
+        self.position = to;
+        Some(mix)
     }
 }
 
 /// Decodes the plan into the queue, staying about half a second ahead.
-fn feed(shared: Arc<Shared>, generation: u64, rate: u32, plan: Vec<AudioSegment>) {
+fn feed(shared: Arc<Shared>, generation: u64, rate: u32, plan: Vec<AudioSource>) {
     let ahead = rate as usize; // stereo samples in half a second
     let mut track = TrackAudio::new(plan, rate);
     while let Some(chunk) = track.next_chunk() {

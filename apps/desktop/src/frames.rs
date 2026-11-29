@@ -7,7 +7,7 @@ use gpui::RenderImage;
 use media::VideoFrame;
 
 use crate::render::Decoders;
-use crate::video_track::FramePlan;
+use crate::video_track::{FramePlan, Overlay};
 
 /// Largest frame the preview renders.
 pub(crate) const PREVIEW_SIZE: (u32, u32) = (1280, 720);
@@ -15,6 +15,7 @@ pub(crate) const PREVIEW_SIZE: (u32, u32) = (1280, 720);
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FrameRequest {
     pub plan: FramePlan,
+    pub overlays: Vec<Overlay>,
     /// Canvas size, fit to the project's shape.
     pub size: (u32, u32),
 }
@@ -39,7 +40,7 @@ impl FrameServer {
                     if decoders.as_ref().is_none_or(|d| d.size() != request.size) {
                         decoders = Some(Decoders::new(request.size, true));
                     }
-                    let bgra = decoders.as_mut().expect("just made").render(&request.plan);
+                    let bgra = decoders.as_mut().expect("just made").render_with(&request.plan, &request.overlays);
                     let frame = VideoFrame {
                         width,
                         height,

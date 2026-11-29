@@ -12,13 +12,14 @@ use crate::components::{Button, ButtonSize, ButtonVariant};
 use crate::panels::on_project;
 use crate::project::{Project, TextTrack};
 use crate::theme::ActiveTheme;
-use crate::video_track::ClipId;
+use crate::video_track::{ClipId, LaneKind};
 
 const LABEL_WIDTH: f32 = 64.;
 const RULER_HEIGHT: f32 = 22.;
 const TEXT_HEIGHT: f32 = 30.;
 const VIDEO_HEIGHT: f32 = 56.;
 const CAPTION_HEIGHT: f32 = 30.;
+const LANE_HEIGHT: f32 = 40.;
 const HANDLE_WIDTH: f32 = 7.;
 const MAX_ZOOM: f32 = 40.;
 
@@ -29,6 +30,8 @@ enum DragKind {
     TrimClip(ClipId, Edge),
     MoveItems(TextTrack),
     TrimItem(TextTrack, CaptionId, Edge),
+    MoveLaneClip(ClipId),
+    TrimLaneClip(ClipId, Edge),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +128,13 @@ impl Timeline {
                     Edge::End => item.end,
                 })
             }
+            DragKind::MoveLaneClip(id) => project.video.lane_clip(id).map_or(0.0, |(_, clip)| clip.start),
+            DragKind::TrimLaneClip(id, edge) => {
+                project.video.lane_clip(id).map_or(0.0, |(_, clip)| match edge {
+                    Edge::Start => clip.start,
+                    Edge::End => clip.duration,
+                })
+            }
         };
         let span = self.span(project);
         self.drag = Some(Drag {
@@ -138,7 +148,11 @@ impl Timeline {
         // records its own step when the clip is dropped.
         if matches!(
             kind,
-            DragKind::TrimClip(..) | DragKind::MoveItems(_) | DragKind::TrimItem(..)
+            DragKind::TrimClip(..)
+                | DragKind::MoveItems(_)
+                | DragKind::TrimItem(..)
+                | DragKind::MoveLaneClip(_)
+                | DragKind::TrimLaneClip(..)
         ) {
             self.project.update(cx, |project, _| project.checkpoint());
         }
@@ -196,6 +210,16 @@ impl Timeline {
                 });
                 if let Some(current) = current {
                     project.trim_item(track, id, edge, target - current, cx);
+                }
+            }
+            DragKind::MoveLaneClip(id) => project.move_lane_clip(id, target, cx),
+            DragKind::TrimLaneClip(id, edge) => {
+                let current = project.video.lane_clip(id).map(|(_, clip)| match edge {
+                    Edge::Start => clip.start,
+                    Edge::End => clip.duration,
+                });
+                if let Some(current) = current {
+                    project.trim_lane_clip(id, edge, target - current, cx);
                 }
             }
         });
@@ -351,6 +375,115 @@ impl Timeline {
             .id(lane_id)
             .relative()
             .h(px(height))
+            .rounded(theme.radius)
+            .bg(colors.muted.opacity(0.6))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    this.project.update(cx, |project, cx| project.clear_selection(cx));
+                }),
+            )
+            .children(blocks)
+            .into_any_element()
+    }
+
+    /// An extra video or audio lane: freely placed clips.
+    fn extra_lane(
+        &self,
+        index: usize,
+        fraction: &dyn Fn(f64) -> gpui::DefiniteLength,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = window.theme();
+        let colors = theme.colors;
+        let project = self.project.read(cx);
+        let lane = &project.video.lanes()[index];
+        let selected = project.video.selected();
+        let color = match lane.kind {
+            LaneKind::Video => colors.chart_1,
+            LaneKind::Audio => colors.chart_5,
+        };
+        let muted = lane.muted;
+        let clips: Vec<_> = lane
+            .clips
+            .iter()
+            .map(|clip| {
+                let name = project
+                    .video
+                    .asset(clip.media)
+                    .map(|asset| asset.name.clone())
+                    .unwrap_or_default();
+                let thumbnail = (lane.kind == LaneKind::Video)
+                    .then(|| project.thumbnails.get(&clip.media).cloned())
+                    .flatten();
+                (clip.id, clip.start, clip.duration, clip.volume, name, thumbnail)
+            })
+            .collect();
+        let lane_id = lane.id;
+
+        let blocks: Vec<AnyElement> = clips
+            .into_iter()
+            .map(|(id, start, duration, volume, name, thumbnail)| {
+                let is_selected = selected == Some(id);
+                let handles = is_selected.then(|| {
+                    self.handles(
+                        ("lane-clip-handle", id),
+                        gpui::white().opacity(0.9),
+                        move |edge| DragKind::TrimLaneClip(id, edge),
+                        cx,
+                    )
+                });
+                let label = if (volume - 1.0).abs() > 0.01 {
+                    format!("{name} · {:.0}%", volume * 100.0)
+                } else {
+                    name
+                };
+                div()
+                    .id(("lane-clip", id))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(fraction(start))
+                    .w(fraction(duration))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .rounded(theme.radius)
+                    .border_2()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .cursor(CursorStyle::OpenHand)
+                    .bg(color.opacity(if muted { 0.2 } else { 0.5 }))
+                    .border_color(if is_selected { gpui::white() } else { color.opacity(0.8) })
+                    .when_some(thumbnail, |this, image| {
+                        this.child(
+                            gpui::img(image)
+                                .flex_none()
+                                .h_full()
+                                .w(px(52.))
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                    })
+                    .child(div().px(px(HANDLE_WIDTH + 2.)).truncate().child(label))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.project.update(cx, |project, cx| project.select_clip(id, cx));
+                            this.begin(DragKind::MoveLaneClip(id), event, window, cx);
+                        }),
+                    )
+                    .when_some(handles, |this, handles| this.children(handles))
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id(("lane", lane_id))
+            .relative()
+            .h(px(LANE_HEIGHT))
             .rounded(theme.radius)
             .bg(colors.muted.opacity(0.6))
             .on_mouse_down(
@@ -581,6 +714,57 @@ impl Render for Timeline {
         });
 
         let text_lane = self.item_lane(TextTrack::Texts, TEXT_HEIGHT, colors.chart_4, &fraction, window, cx);
+        // Extra lanes: overlays stack above the main track (newest on top),
+        // audio lanes go below it.
+        let lanes: Vec<(usize, LaneKind, crate::video_track::LaneId, bool)> = self
+            .project
+            .read(cx)
+            .video
+            .lanes()
+            .iter()
+            .enumerate()
+            .map(|(index, lane)| (index, lane.kind, lane.id, lane.muted))
+            .collect();
+        let video_lanes: Vec<_> = lanes.iter().filter(|l| l.1 == LaneKind::Video).rev().cloned().collect();
+        let audio_lanes: Vec<_> = lanes.iter().filter(|l| l.1 == LaneKind::Audio).cloned().collect();
+        let overlay_rows: Vec<AnyElement> = video_lanes
+            .iter()
+            .map(|(index, ..)| self.extra_lane(*index, &fraction, window, cx))
+            .collect();
+        let audio_rows: Vec<AnyElement> = audio_lanes
+            .iter()
+            .map(|(index, ..)| self.extra_lane(*index, &fraction, window, cx))
+            .collect();
+        let lane_label = |name: String, lane: crate::video_track::LaneId, muted: bool| {
+            div()
+                .h(px(LANE_HEIGHT))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(name)
+                .child(
+                    Button::new(("mute", lane), if muted { "🔇" } else { "🔈" })
+                        .size(ButtonSize::IconXSmall)
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(on_project(&self.project, move |project, cx| {
+                            project.toggle_lane_mute(lane, cx)
+                        })),
+                )
+                .into_any_element()
+        };
+        let overlay_labels: Vec<AnyElement> = video_lanes
+            .iter()
+            .enumerate()
+            .map(|(n, (_, _, id, muted))| lane_label(format!("Overlay {}", video_lanes.len() - n), *id, *muted))
+            .collect();
+        let audio_labels: Vec<AnyElement> = audio_lanes
+            .iter()
+            .enumerate()
+            .map(|(n, (_, _, id, muted))| lane_label(format!("Audio {}", n + 1), *id, *muted))
+            .collect();
         let video_lane = self.video_lane(&fraction, window, cx);
         let caption_lane =
             self.item_lane(TextTrack::Captions, CAPTION_HEIGHT, colors.chart_2, &fraction, window, cx);
@@ -713,10 +897,12 @@ impl Render for Timeline {
             )
             .child(
                 div()
+                    .id("tracks-vertical")
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .gap_2()
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .flex()
@@ -725,7 +911,9 @@ impl Render for Timeline {
                             .w(px(LABEL_WIDTH))
                             .child(label("", RULER_HEIGHT))
                             .child(label("Text", TEXT_HEIGHT))
-                            .child(label("Video", VIDEO_HEIGHT))
+                            .children(overlay_labels)
+                            .child(label("Main", VIDEO_HEIGHT))
+                            .children(audio_labels)
                             .child(label("Captions", CAPTION_HEIGHT)),
                     )
                     .child(
@@ -784,7 +972,9 @@ impl Render for Timeline {
                                             .children(ticks),
                                     )
                                     .child(text_lane)
+                                    .children(overlay_rows)
                                     .child(video_lane)
+                                    .children(audio_rows)
                                     .child(caption_lane)
                                     .child(
                                         div()

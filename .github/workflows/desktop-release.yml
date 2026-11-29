@@ -194,14 +194,16 @@ jobs:
             **What it does** (the timeline works like CapCut's)
             - Import videos and audio; they go to the end of the main track.
             - Hold and drag on the ruler to move the playhead; Space plays with sound.
+            - Multiple tracks: overlay videos (picture in picture, with size and position) and audio tracks for
+              music and narration; volume per clip, mute per track, all mixed together.
             - Drag clips to reorder them; drag captions and text to move them; drag the edges of the selected item to trim it.
             - Split (S) and delete (Backspace).
             - Transitions on any cut: dissolve, fade to black, wipe, slide.
             - Text: add titles and labels, type them in the inspector, drag them in the preview.
             - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove)
               and change font size, color, bold, italic, background and position together. Import and export `.srt`.
-            - **Auto captions**: the timeline's speech becomes timed captions (Portuguese, English, Spanish or
-              detected automatically). Runs on your computer; the speech model (82 or 264 MB) downloads once.
+            - **Auto captions**: the timeline's speech becomes timed captions in 30 languages (or detected
+              automatically). Runs on your computer; download a speech model (82, 264 or 539 MB) once.
             - **Undo / redo**: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z (or Ctrl+Y).
             - **Export video**: an MP4 (H.264 + AAC) with transitions, text and captions burned in.
 

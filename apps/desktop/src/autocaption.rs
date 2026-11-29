@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::audio::TrackAudio;
-use crate::video_track::AudioSegment;
+use crate::video_track::AudioSource;
 
 /// Whisper listens at 16 kHz.
 const SAMPLE_RATE: u32 = 16_000;
@@ -22,48 +22,70 @@ const MAX_CAPTION_CHARS: i32 = 42;
 const MODEL_BASE_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1";
 
-/// The language spoken, or automatic detection.
+/// The language spoken, or automatic detection. Every model knows all of
+/// them, so picking another language never needs a download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Language {
-    Auto,
-    Portuguese,
-    English,
-    Spanish,
+pub(crate) struct Language {
+    /// Whisper's code, or "auto".
+    code: &'static str,
+    name: &'static str,
 }
 
 impl Language {
-    pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::Portuguese, Self::English, Self::Spanish];
+    pub(crate) const AUTO: Self = Self { code: "auto", name: "Auto" };
+
+    /// Common languages, named in their own language.
+    pub(crate) const ALL: [Self; 31] = [
+        Self::AUTO,
+        Self { code: "pt", name: "Português" },
+        Self { code: "en", name: "English" },
+        Self { code: "es", name: "Español" },
+        Self { code: "fr", name: "Français" },
+        Self { code: "de", name: "Deutsch" },
+        Self { code: "it", name: "Italiano" },
+        Self { code: "nl", name: "Nederlands" },
+        Self { code: "pl", name: "Polski" },
+        Self { code: "ru", name: "Русский" },
+        Self { code: "uk", name: "Українська" },
+        Self { code: "tr", name: "Türkçe" },
+        Self { code: "ar", name: "العربية" },
+        Self { code: "he", name: "עברית" },
+        Self { code: "hi", name: "हिन्दी" },
+        Self { code: "ja", name: "日本語" },
+        Self { code: "ko", name: "한국어" },
+        Self { code: "zh", name: "中文" },
+        Self { code: "id", name: "Bahasa Indonesia" },
+        Self { code: "vi", name: "Tiếng Việt" },
+        Self { code: "th", name: "ไทย" },
+        Self { code: "sv", name: "Svenska" },
+        Self { code: "da", name: "Dansk" },
+        Self { code: "no", name: "Norsk" },
+        Self { code: "fi", name: "Suomi" },
+        Self { code: "cs", name: "Čeština" },
+        Self { code: "el", name: "Ελληνικά" },
+        Self { code: "ro", name: "Română" },
+        Self { code: "hu", name: "Magyar" },
+        Self { code: "ca", name: "Català" },
+        Self { code: "gl", name: "Galego" },
+    ];
 
     pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Portuguese => "Português",
-            Self::English => "English",
-            Self::Spanish => "Español",
-        }
+        self.name
     }
 
     fn code(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Portuguese => "pt",
-            Self::English => "en",
-            Self::Spanish => "es",
-        }
+        self.code
     }
 
-    /// The computer's language when it is one of ours, else automatic.
+    /// The computer's language when it is in the list, else automatic.
     pub(crate) fn from_system() -> Self {
         let locale = sys_locale::get_locale().unwrap_or_default().to_lowercase();
-        if locale.starts_with("pt") {
-            Self::Portuguese
-        } else if locale.starts_with("es") {
-            Self::Spanish
-        } else if locale.starts_with("en") {
-            Self::English
-        } else {
-            Self::Auto
-        }
+        let prefix = locale.split(['-', '_']).next().unwrap_or_default();
+        Self::ALL
+            .into_iter()
+            .skip(1)
+            .find(|language| language.code == prefix)
+            .unwrap_or(Self::AUTO)
     }
 }
 
@@ -71,6 +93,7 @@ impl Language {
 pub(crate) enum Quality {
     Fast,
     Better,
+    Best,
 }
 
 struct Model {
@@ -93,6 +116,22 @@ impl Quality {
                 size: 264_464_607,
                 sha256: "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f",
             },
+            // Medium, 5-bit: the most accurate, and the slowest.
+            Self::Best => Model {
+                file: "ggml-medium-q5_0.bin",
+                size: 539_212_467,
+                sha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+            },
+        }
+    }
+
+    pub(crate) const ALL: [Self; 3] = [Self::Fast, Self::Better, Self::Best];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Faster",
+            Self::Better => "Better",
+            Self::Best => "Best",
         }
     }
 
@@ -134,8 +173,29 @@ pub(crate) enum Event {
     Failed(String),
 }
 
+/// Downloads a model without transcribing anything.
+pub(crate) fn spawn_download(quality: Quality, cancel: Arc<AtomicBool>) -> flume::Receiver<Event> {
+    let (events, receiver) = flume::unbounded();
+    std::thread::Builder::new()
+        .name("model-download".into())
+        .spawn(move || {
+            let model = quality.model();
+            let result = if quality.is_downloaded() {
+                Ok(())
+            } else {
+                download(&model, &model_path(&model), &cancel, &events)
+            };
+            let _ = events.send(match result {
+                Ok(()) => Event::Done(Vec::new()),
+                Err(error) => Event::Failed(error),
+            });
+        })
+        .expect("failed to start the model download thread");
+    receiver
+}
+
 pub(crate) fn spawn(
-    plan: Vec<AudioSegment>,
+    plan: Vec<AudioSource>,
     duration: f64,
     quality: Quality,
     language: Language,
@@ -156,7 +216,7 @@ pub(crate) fn spawn(
 }
 
 fn run(
-    plan: Vec<AudioSegment>,
+    plan: Vec<AudioSource>,
     duration: f64,
     quality: Quality,
     language: Language,
@@ -235,7 +295,7 @@ fn download(
 }
 
 /// The timeline's sound as whisper wants it: mono, 16 kHz.
-fn timeline_audio(plan: Vec<AudioSegment>, duration: f64, cancel: &AtomicBool) -> Result<Vec<f32>, String> {
+fn timeline_audio(plan: Vec<AudioSource>, duration: f64, cancel: &AtomicBool) -> Result<Vec<f32>, String> {
     let mut track = TrackAudio::new(plan, SAMPLE_RATE);
     let mut mono = Vec::with_capacity((duration * SAMPLE_RATE as f64) as usize + SAMPLE_RATE as usize);
     while let Some(chunk) = track.next_chunk() {
@@ -337,11 +397,13 @@ mod tests {
         };
         let info = media::probe(&path).unwrap();
         let duration = info.duration;
-        let plan = vec![AudioSegment {
+        let plan = vec![AudioSource {
             path,
             has_audio: true,
+            start: 0.0,
             source_start: 0.0,
             duration,
+            volume: 1.0,
         }];
         let events = spawn(
             plan,
@@ -352,7 +414,7 @@ mod tests {
             } else {
                 Quality::Fast
             },
-            Language::Portuguese,
+            Language::ALL[1],
             Arc::new(AtomicBool::new(false)),
         );
         let cues = loop {

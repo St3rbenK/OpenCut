@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use media::{VideoDecoder, VideoFrame};
 
-use crate::video_track::{FramePlan, FrameSource, TransitionKind};
+use crate::video_track::{FramePlan, FrameSource, Overlay, TransitionKind};
 
 /// Open decoders, one per file and side of a transition (so a transition
 /// within one file doesn't seek back and forth).
@@ -47,7 +47,21 @@ impl Decoders {
         self.open.get_mut(&key)?.frame_at(source.time).ok().flatten()
     }
 
-    /// The finished frame for `plan`, BGRA at the decoders' size.
+    /// The finished frame: `plan` for the main track, then each overlay
+    /// on top in order. BGRA at the decoders' size.
+    pub(crate) fn render_with(&mut self, plan: &FramePlan, overlays: &[Overlay]) -> Vec<u8> {
+        let mut canvas = self.render(plan);
+        let (width, height) = self.size;
+        for (index, overlay) in overlays.iter().enumerate() {
+            let side = 2 + index.min(200) as u8;
+            if let Some(frame) = self.frame(&overlay.source, side) {
+                paste_scaled(&mut canvas, width, height, &frame, overlay.scale, overlay.position);
+            }
+        }
+        canvas
+    }
+
+    /// The main track's frame for `plan`, BGRA at the decoders' size.
     pub(crate) fn render(&mut self, plan: &FramePlan) -> Vec<u8> {
         let (width, height) = self.size;
         match plan {
@@ -89,6 +103,44 @@ pub(crate) fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<
         canvas[start..start + w * 4].copy_from_slice(src);
     }
     canvas
+}
+
+/// Pastes `frame` scaled by `scale`, centered on `position` (0..1 of the
+/// canvas) and kept inside it. Bilinear sampling.
+pub(crate) fn paste_scaled(
+    canvas: &mut [u8],
+    width: u32,
+    height: u32,
+    frame: &VideoFrame,
+    scale: f32,
+    position: (f32, f32),
+) {
+    let target_w = ((frame.width as f32 * scale).round() as usize).clamp(1, width as usize);
+    let target_h = ((frame.height as f32 * scale).round() as usize).clamp(1, height as usize);
+    let (w, h) = (width as usize, height as usize);
+    let left = ((position.0 * w as f32 - target_w as f32 / 2.0).round() as isize)
+        .clamp(0, (w - target_w) as isize) as usize;
+    let top = ((position.1 * h as f32 - target_h as f32 / 2.0).round() as isize)
+        .clamp(0, (h - target_h) as isize) as usize;
+    let (sw, sh) = (frame.width as usize, frame.height as usize);
+    let sample = |x: usize, y: usize, channel: usize| frame.bgra[(y * sw + x) * 4 + channel] as f32;
+    for ty in 0..target_h {
+        let fy = ((ty as f32 + 0.5) * sh as f32 / target_h as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let (y0, wy) = (fy.floor() as usize, fy.fract());
+        let y1 = (y0 + 1).min(sh - 1);
+        for tx in 0..target_w {
+            let fx = ((tx as f32 + 0.5) * sw as f32 / target_w as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let (x0, wx) = (fx.floor() as usize, fx.fract());
+            let x1 = (x0 + 1).min(sw - 1);
+            let out = ((top + ty) * w + left + tx) * 4;
+            for channel in 0..3 {
+                let top_row = sample(x0, y0, channel) * (1.0 - wx) + sample(x1, y0, channel) * wx;
+                let bottom_row = sample(x0, y1, channel) * (1.0 - wx) + sample(x1, y1, channel) * wx;
+                canvas[out + channel] = (top_row * (1.0 - wy) + bottom_row * wy).round() as u8;
+            }
+            canvas[out + 3] = 255;
+        }
+    }
 }
 
 /// `a` giving way to `b` at `progress` (0 → 1).
@@ -188,5 +240,21 @@ mod tests {
         let out = layer(4, 2, Some(&frame));
         let px = |x: usize| out[x * 4];
         assert_eq!((px(0), px(1), px(2), px(3)), (0, 9, 9, 0));
+    }
+
+    #[test]
+    fn overlays_paste_scaled_and_placed() {
+        let frame = VideoFrame {
+            width: 4,
+            height: 4,
+            bgra: [200u8, 200, 200, 255].repeat(16),
+            time: 0.0,
+        };
+        let mut canvas = [0u8, 0, 0, 255].repeat(8 * 8);
+        // Half size in the top-right corner (pushed inside the frame).
+        paste_scaled(&mut canvas, 8, 8, &frame, 0.5, (1.0, 0.0));
+        let px = |x: usize, y: usize| canvas[(y * 8 + x) * 4];
+        assert_eq!((px(6, 0), px(7, 1)), (200, 200));
+        assert_eq!((px(5, 0), px(6, 2)), (0, 0));
     }
 }

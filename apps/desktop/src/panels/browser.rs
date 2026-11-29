@@ -6,7 +6,8 @@ use crate::autocaption::Quality;
 use crate::captions::{format_timestamp, srt};
 use crate::components::{Button, ButtonSize, ButtonVariant, Label, Separator};
 use crate::panels::{format_duration, on_project, select_caption_on_click};
-use crate::project::{Project, TextPreset};
+use crate::project::{ImportTarget, Project, TextPreset};
+use crate::video_track::LaneKind;
 use crate::theme::ActiveTheme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,8 @@ enum Tab {
 pub(crate) struct Browser {
     project: Entity<Project>,
     tab: Tab,
+    /// The speech language list is open.
+    choosing_language: bool,
 }
 
 impl Browser {
@@ -28,10 +31,15 @@ impl Browser {
         Self {
             project,
             tab: Tab::Media,
+            choosing_language: false,
         }
     }
 
     fn import_media(&mut self, cx: &mut Context<Self>) {
+        self.import(ImportTarget::Main, cx)
+    }
+
+    fn import(&mut self, target: ImportTarget, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -43,7 +51,7 @@ impl Browser {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
-            let _ = project.update(cx, |project, cx| project.import(paths, cx));
+            let _ = project.update(cx, |project, cx| project.import_to(paths, target, cx));
         })
         .detach();
     }
@@ -121,8 +129,7 @@ impl Browser {
                 format!("{name} ({} MB download)", quality.megabytes())
             }
         };
-        let better = label(Quality::Better, "Better");
-        let fast = label(Quality::Fast, "Faster");
+        let labels = Quality::ALL.map(|quality| label(quality, quality.label()));
         let replacing = if project.captions.captions().is_empty() {
             ""
         } else {
@@ -137,7 +144,7 @@ impl Browser {
             gpui::PromptLevel::Info,
             "Generate captions automatically?",
             Some(&detail),
-            &[better.as_str(), fast.as_str(), "Cancel"],
+            &[labels[1].as_str(), labels[0].as_str(), labels[2].as_str(), "Cancel"],
             cx,
         );
         let project = self.project.clone();
@@ -145,11 +152,115 @@ impl Browser {
             let quality = match answer.await {
                 Ok(0) => Quality::Better,
                 Ok(1) => Quality::Fast,
+                Ok(2) => Quality::Best,
                 _ => return,
             };
             let _ = project.update(cx, |project, cx| project.auto_captions(quality, cx));
         })
         .detach();
+    }
+
+    /// The speech language, and the models with their download buttons.
+    fn speech_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = window.theme();
+        let colors = theme.colors;
+        let project = self.project.read(cx);
+        let language = project.caption_language;
+        let downloading = project.model_download();
+
+        let picker = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(Label::new("Spoken language").muted())
+            .child(
+                Button::new("language", format!("{} ▾", language.label()))
+                    .size(ButtonSize::XSmall)
+                    .variant(ButtonVariant::Outline)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choosing_language = !this.choosing_language;
+                        cx.notify();
+                    })),
+            );
+        let list = self.choosing_language.then(|| {
+            div()
+                .id("languages")
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .max_h(px(140.))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(colors.border)
+                .children(crate::autocaption::Language::ALL.map(|choice| {
+                    Button::new(choice.label(), choice.label())
+                        .size(ButtonSize::XSmall)
+                        .variant(if choice == language {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choosing_language = false;
+                            this.project.update(cx, |project, cx| {
+                                project.caption_language = choice;
+                                cx.notify();
+                            });
+                        }))
+                }))
+        });
+
+        let models = Quality::ALL.map(|quality| {
+            let state: gpui::AnyElement = match downloading {
+                Some((current, fraction)) if current == quality => div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .child(format!("{:.0}%", fraction * 100.0))
+                    .child(
+                        Button::new(("cancel-model", quality as usize), "Cancel")
+                            .size(ButtonSize::XSmall)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(on_project(&self.project, |project, cx| {
+                                project.cancel_model_download(cx)
+                            })),
+                    )
+                    .into_any_element(),
+                _ if quality.is_downloaded() => div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child("✓ Downloaded")
+                    .into_any_element(),
+                _ => Button::new(("download-model", quality as usize), "⬇ Download")
+                    .size(ButtonSize::XSmall)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(downloading.is_some())
+                    .on_click(on_project(&self.project, move |project, cx| {
+                        project.download_model(quality, cx)
+                    }))
+                    .into_any_element(),
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .child(format!("{} · {} MB", quality.label(), quality.megabytes()))
+                .child(state)
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(picker)
+            .when_some(list, |this, list| this.child(list))
+            .child(Label::new("Speech models (each knows every language)").muted())
+            .children(models)
+            .into_any_element()
     }
 
     fn tab_button(&self, tab: Tab, label: &'static str, cx: &mut Context<Self>) -> Button {
@@ -183,6 +294,8 @@ impl Browser {
                 None => format!("{} · audio", format_duration(asset.info.duration)),
             };
             let id = asset.id;
+            let has_video = asset.info.video.is_some();
+            let has_audio = asset.info.has_audio;
             div()
                 .flex()
                 .gap_2()
@@ -217,12 +330,38 @@ impl Browser {
                         ),
                 )
                 .child(
-                    Button::new(("add-media", id), "+")
-                        .size(ButtonSize::IconSmall)
-                        .variant(ButtonVariant::Outline)
-                        .on_click(on_project(&self.project, move |project, cx| {
-                            project.add_to_timeline(id, cx)
-                        })),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .when(has_video, |this| {
+                            this.child(
+                                Button::new(("add-main", id), "+ Main")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(on_project(&self.project, move |project, cx| {
+                                        project.add_to_timeline(id, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("add-overlay", id), "+ Overlay")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(on_project(&self.project, move |project, cx| {
+                                        project.add_to_lane(LaneKind::Video, id, cx)
+                                    })),
+                            )
+                        })
+                        .when(has_audio, |this| {
+                            this.child(
+                                Button::new(("add-audio", id), "+ Audio")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(on_project(&self.project, move |project, cx| {
+                                        project.add_to_lane(LaneKind::Audio, id, cx)
+                                    })),
+                            )
+                        }),
                 )
         });
 
@@ -233,11 +372,22 @@ impl Browser {
             .flex_1()
             .min_h_0()
             .child(
-                div().flex().gap_1().p_2().child(
-                    Button::new("import-media", "Import media")
-                        .size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| this.import_media(cx))),
-                ),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .p_2()
+                    .child(
+                        Button::new("import-media", "Import media")
+                            .size(ButtonSize::Small)
+                            .on_click(cx.listener(|this, _, _, cx| this.import_media(cx))),
+                    )
+                    .child(
+                        Button::new("import-music", "♪ Add music / audio")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .on_click(cx.listener(|this, _, _, cx| this.import(ImportTarget::Audio, cx))),
+                    ),
             )
             .child(Separator::horizontal())
             .child(
@@ -256,8 +406,9 @@ impl Browser {
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
                                 .child(
-                                    "Import videos (mp4, mov, mkv, webm…) or audio. \
-                                     They go to the end of the timeline.",
+                                    "Import videos (mp4, mov, mkv, webm…): they go to the end of \
+                                     the main track. Music and other sound go to an audio track \
+                                     at the playhead. Use + Overlay to lay a video over the main one.",
                                 ),
                         )
                     })
@@ -316,6 +467,7 @@ impl Browser {
     }
 
     fn captions_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let speech = self.speech_settings(window, cx);
         let theme = window.theme();
         let colors = theme.colors;
         let project = self.project.read(cx);
@@ -404,27 +556,7 @@ impl Browser {
                             .on_click(cx.listener(|this, _, window, cx| this.auto_captions(window, cx)))
                             .into_any_element(),
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
-                            .child(Label::new("Speech:").muted())
-                            .children(crate::autocaption::Language::ALL.map(|language| {
-                                Button::new(language.label(), language.label())
-                                    .size(ButtonSize::XSmall)
-                                    .variant(if project.caption_language == language {
-                                        ButtonVariant::Secondary
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .on_click(on_project(&self.project, move |project, cx| {
-                                        project.caption_language = language;
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
+                    .child(speech)
                     .child(Label::new(format!("{selected}/{total} selected")).muted())
                     .child(
                         div()

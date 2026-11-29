@@ -325,18 +325,49 @@ impl Render for Inspector {
                 .children(self.transition_controls(transition, window));
         }
 
-        // A selected video clip, with its media's name.
+        // A selected clip: on the main track or an extra lane.
+        struct ClipView {
+            id: crate::video_track::ClipId,
+            title: &'static str,
+            name: String,
+            start: f64,
+            source_start: f64,
+            duration: f64,
+            volume: f32,
+            has_audio: bool,
+            overlay: Option<(f32, (f32, f32))>,
+        }
         let clip = project.video.selected().and_then(|id| {
+            if let Some((lane, clip)) = project.video.lane_clip(id) {
+                let asset = project.video.asset(clip.media)?;
+                let video = lane.kind == crate::video_track::LaneKind::Video;
+                return Some(ClipView {
+                    id,
+                    title: if video { "Overlay clip" } else { "Audio clip" },
+                    name: asset.name.clone(),
+                    start: clip.start,
+                    source_start: clip.source_start,
+                    duration: clip.duration,
+                    volume: clip.volume,
+                    has_audio: asset.info.has_audio,
+                    overlay: video.then_some((clip.scale, clip.position)),
+                });
+            }
             let placed = project.video.placed().find(|placed| placed.clip.id == id)?;
             let asset = project.video.asset(placed.clip.media)?;
-            Some((
-                asset.name.clone(),
-                placed.start,
-                placed.clip.source_start,
-                placed.clip.duration,
-            ))
+            Some(ClipView {
+                id,
+                title: "Video clip",
+                name: asset.name.clone(),
+                start: placed.start,
+                source_start: placed.clip.source_start,
+                duration: placed.clip.duration,
+                volume: placed.clip.volume,
+                has_audio: asset.info.has_audio,
+                overlay: None,
+            })
         });
-        if let Some((name, start, source_start, duration)) = clip {
+        if let Some(clip) = clip {
             let row = |label: &'static str, value: String| {
                 div()
                     .flex()
@@ -345,16 +376,120 @@ impl Render for Inspector {
                     .child(div().text_color(colors.muted_foreground).child(label))
                     .child(value)
             };
+            let id = clip.id;
+            let volume = clip.volume;
+            let set_volume = |value: f32| {
+                let project = self.track.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    project.update(cx, |project, cx| project.set_volume(id, value, cx))
+                }
+            };
+            let sound = clip.has_audio.then(|| {
+                section(
+                    "Volume",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("volume-down", "−")
+                                .size(ButtonSize::IconSmall)
+                                .variant(ButtonVariant::Outline)
+                                .on_click(set_volume((volume - 0.1).max(0.0))),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(56.))
+                                .text_center()
+                                .text_sm()
+                                .child(format!("{:.0}%", volume * 100.0)),
+                        )
+                        .child(
+                            Button::new("volume-up", "+")
+                                .size(ButtonSize::IconSmall)
+                                .variant(ButtonVariant::Outline)
+                                .on_click(set_volume(volume + 0.1)),
+                        )
+                        .child(
+                            Button::new("mute-clip", if volume == 0.0 { "Unmute" } else { "Mute" })
+                                .size(ButtonSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(set_volume(if volume == 0.0 { 1.0 } else { 0.0 })),
+                        ),
+                )
+            });
+            let layout = clip.overlay.map(|(scale, position)| {
+                let set_layout = |scale: f32, position: (f32, f32)| {
+                    let project = self.track.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        project.update(cx, |project, cx| {
+                            project.set_overlay_layout(id, scale, position, cx)
+                        })
+                    }
+                };
+                let places: [(&'static str, (f32, f32)); 5] = [
+                    ("Center", (0.5, 0.5)),
+                    ("Top left", (0.0, 0.0)),
+                    ("Top right", (1.0, 0.0)),
+                    ("Bottom left", (0.0, 1.0)),
+                    ("Bottom right", (1.0, 1.0)),
+                ];
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(section(
+                        "Size",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("overlay-smaller", "−")
+                                    .size(ButtonSize::IconSmall)
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(set_layout(scale - 0.1, position)),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(56.))
+                                    .text_center()
+                                    .text_sm()
+                                    .child(format!("{:.0}%", scale * 100.0)),
+                            )
+                            .child(
+                                Button::new("overlay-larger", "+")
+                                    .size(ButtonSize::IconSmall)
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(set_layout(scale + 0.1, position)),
+                            ),
+                    ))
+                    .child(section(
+                        "Position",
+                        div().flex().flex_wrap().gap_1().children(places.map(|(name, place)| {
+                            Button::new(SharedString::from(format!("place-{name}")), name)
+                                .size(ButtonSize::Small)
+                                .variant(if position == place {
+                                    ButtonVariant::Default
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .on_click(set_layout(scale, place))
+                        })),
+                    ))
+            });
             return panel
-                .child(Label::new("Video clip"))
-                .child(div().text_sm().child(name))
+                .child(Label::new(clip.title))
+                .child(div().text_sm().child(clip.name))
                 .child(Separator::horizontal())
-                .child(row("Starts at", format_duration(start)))
-                .child(row("Duration", format_duration(duration)))
-                .child(row("From media time", format_duration(source_start)))
+                .when_some(sound, |this, sound| this.child(sound))
+                .when_some(layout, |this, layout| this.child(layout))
                 .child(Separator::horizontal())
+                .child(row("Starts at", format_duration(clip.start)))
+                .child(row("Duration", format_duration(clip.duration)))
+                .child(row("From media time", format_duration(clip.source_start)))
                 .child(div().text_xs().text_color(colors.muted_foreground).child(
-                    "Drag the clip to reorder it, or its edges to trim. \
+                    "Drag the clip to move it, or its edges to trim. \
                      S splits at the playhead · Backspace deletes.",
                 ));
         }

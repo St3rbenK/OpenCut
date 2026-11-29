@@ -79,7 +79,7 @@ impl Preview {
 
     fn request_frame(&mut self, cx: &mut Context<Self>) {
         let project = self.project.read(cx);
-        if project.video.placed().next().is_none() {
+        if project.video.placed().next().is_none() && project.video.lanes().is_empty() {
             self.last_request = None;
             if self.image.is_some() {
                 self.set_image(None, cx);
@@ -88,6 +88,7 @@ impl Preview {
         }
         let request = FrameRequest {
             plan: project.video.frame_plan(project.playhead),
+            overlays: project.video.overlays(project.playhead),
             size: preview_size(project.video.output_size()),
         };
         if self.last_request.as_ref() != Some(&request) {
