@@ -9,14 +9,74 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext, Context, RenderImage, SharedString};
 
 use crate::audio::AudioPlayer;
-use crate::captions::{CaptionId, CaptionTrack, SelectMode};
+use crate::captions::{CaptionId, CaptionStyle, CaptionTrack, Edge, SelectMode};
 use crate::export::{ExportEvent, ExportJob};
 use crate::frames::to_render_image;
-use crate::video_track::{MediaId, VideoTrack};
+use crate::video_track::{ClipId, MediaId, Transition, TransitionKind, VideoTrack, DEFAULT_TRANSITION};
+
+/// Which captions-like track an item belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextTrack {
+    Captions,
+    Texts,
+}
+
+/// Ready-made text styles in the Text tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextPreset {
+    Plain,
+    Title,
+    Label,
+}
+
+impl TextPreset {
+    pub(crate) const ALL: [Self; 3] = [Self::Plain, Self::Title, Self::Label];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Default text",
+            Self::Title => "Title",
+            Self::Label => "Label",
+        }
+    }
+
+    fn style(self) -> (CaptionStyle, &'static str, (f32, f32)) {
+        let base = CaptionStyle {
+            background: false,
+            ..CaptionStyle::default()
+        };
+        match self {
+            Self::Plain => (base, "Text", (0.5, 0.5)),
+            Self::Title => (
+                CaptionStyle {
+                    font_size: 64.0,
+                    bold: true,
+                    ..base
+                },
+                "Title",
+                (0.5, 0.3),
+            ),
+            Self::Label => (
+                CaptionStyle {
+                    font_size: 26.0,
+                    color: 0xFFD60A,
+                    background: true,
+                    ..base
+                },
+                "Label",
+                (0.2, 0.15),
+            ),
+        }
+    }
+}
 
 pub(crate) struct Project {
     pub captions: CaptionTrack,
+    /// Free-standing text items (titles, labels), placed anywhere.
+    pub texts: CaptionTrack,
     pub video: VideoTrack,
+    /// The cut whose transition is selected, by the clip before it.
+    pub selected_transition: Option<ClipId>,
     /// Seconds.
     pub playhead: f64,
     pub thumbnails: HashMap<MediaId, Arc<RenderImage>>,
@@ -37,7 +97,9 @@ impl Project {
     pub(crate) fn new() -> Self {
         Self {
             captions: CaptionTrack::demo(),
+            texts: CaptionTrack::default(),
             video: VideoTrack::default(),
+            selected_transition: None,
             playhead: 0.0,
             thumbnails: HashMap::new(),
             status: None,
@@ -49,7 +111,10 @@ impl Project {
     }
 
     pub(crate) fn duration(&self) -> f64 {
-        self.video.duration().max(self.captions.duration())
+        self.video
+            .duration()
+            .max(self.captions.duration())
+            .max(self.texts.duration())
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -122,17 +187,129 @@ impl Project {
         cx.notify();
     }
 
-    pub(crate) fn select_caption(&mut self, id: CaptionId, mode: SelectMode, cx: &mut Context<Self>) {
+    pub(crate) fn track(&self, track: TextTrack) -> &CaptionTrack {
+        match track {
+            TextTrack::Captions => &self.captions,
+            TextTrack::Texts => &self.texts,
+        }
+    }
+
+    pub(crate) fn track_mut(&mut self, track: TextTrack) -> &mut CaptionTrack {
+        match track {
+            TextTrack::Captions => &mut self.captions,
+            TextTrack::Texts => &mut self.texts,
+        }
+    }
+
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.captions.clear_selection();
+        self.texts.clear_selection();
         self.video.select(None);
-        if let Some(start) = self.captions.select(id, mode) {
+        self.selected_transition = None;
+        cx.notify();
+    }
+
+    /// Selects in the caption list: also moves the playhead to it.
+    pub(crate) fn select_caption(&mut self, id: CaptionId, mode: SelectMode, cx: &mut Context<Self>) {
+        if let Some(start) = self.select_item(TextTrack::Captions, id, mode, cx) {
             self.seek(start, cx);
+        }
+    }
+
+    /// Selects a caption or text item, keeping a multiple selection when the
+    /// clicked item is already in it (so it can be dragged together).
+    pub(crate) fn select_item(
+        &mut self,
+        track: TextTrack,
+        id: CaptionId,
+        mode: SelectMode,
+        cx: &mut Context<Self>,
+    ) -> Option<f64> {
+        let other = match track {
+            TextTrack::Captions => TextTrack::Texts,
+            TextTrack::Texts => TextTrack::Captions,
+        };
+        self.track_mut(other).clear_selection();
+        self.video.select(None);
+        self.selected_transition = None;
+        let keep = mode == SelectMode::Replace && self.track(track).is_selected(id);
+        let start = if keep {
+            self.track(track).get(id).map(|item| item.start)
+        } else {
+            self.track_mut(track).select(id, mode)
+        };
+        cx.notify();
+        start
+    }
+
+    pub(crate) fn select_clip(&mut self, clip: ClipId, cx: &mut Context<Self>) {
+        self.clear_selection(cx);
+        self.video.select(Some(clip));
+        cx.notify();
+    }
+
+    /// Selects the cut after `clip`, adding a dissolve if it has none yet.
+    pub(crate) fn select_transition(&mut self, clip: ClipId, cx: &mut Context<Self>) {
+        self.clear_selection(cx);
+        if self.video.transition_after(clip).is_none() {
+            self.video.set_transition(
+                clip,
+                Some(Transition {
+                    kind: TransitionKind::Dissolve,
+                    duration: DEFAULT_TRANSITION,
+                }),
+            );
+        }
+        self.selected_transition = Some(clip);
+        cx.notify();
+    }
+
+    pub(crate) fn set_transition(&mut self, transition: Option<Transition>, cx: &mut Context<Self>) {
+        if let Some(clip) = self.selected_transition {
+            self.video.set_transition(clip, transition);
+            if transition.is_none() {
+                self.selected_transition = None;
+            }
         }
         cx.notify();
     }
 
-    pub(crate) fn select_clip(&mut self, clip: u64, cx: &mut Context<Self>) {
-        self.captions.clear_selection();
-        self.video.select(Some(clip));
+    pub(crate) fn add_text(&mut self, preset: TextPreset, cx: &mut Context<Self>) {
+        let (style, text, anchor) = preset.style();
+        self.clear_selection(cx);
+        let start = self.playhead;
+        self.texts.add_text(start, 3.0, text.to_string(), style, anchor);
+        cx.notify();
+    }
+
+    /// Applies a style change to the selected captions or text items.
+    pub(crate) fn apply_style(&mut self, change: crate::captions::StyleChange, cx: &mut Context<Self>) {
+        self.captions.apply_style(change);
+        self.texts.apply_style(change);
+        cx.notify();
+    }
+
+    pub(crate) fn move_items(&mut self, track: TextTrack, delta: f64, cx: &mut Context<Self>) {
+        self.track_mut(track).move_selected(delta);
+        cx.notify();
+    }
+
+    pub(crate) fn trim_item(&mut self, track: TextTrack, id: CaptionId, edge: Edge, delta: f64, cx: &mut Context<Self>) {
+        self.track_mut(track).trim(id, edge, delta);
+        cx.notify();
+    }
+
+    pub(crate) fn trim_clip(&mut self, clip: ClipId, edge: Edge, delta: f64, cx: &mut Context<Self>) {
+        self.video.trim(clip, edge, delta);
+        self.playhead = self.playhead.min(self.duration());
+        cx.notify();
+    }
+
+    pub(crate) fn move_clip(&mut self, clip: ClipId, index: usize, cx: &mut Context<Self>) {
+        self.video.move_clip(clip, index);
+        if self.playing {
+            self.play(cx);
+        }
         cx.notify();
     }
 
@@ -146,6 +323,10 @@ impl Project {
     pub(crate) fn delete_selected(&mut self, cx: &mut Context<Self>) {
         let deleted_clip = self.video.delete_selected();
         self.captions.delete_selected();
+        self.texts.delete_selected();
+        if let Some(clip) = self.selected_transition.take() {
+            self.video.set_transition(clip, None);
+        }
         if deleted_clip {
             self.playhead = self.playhead.min(self.duration());
             if self.playing {
@@ -275,6 +456,7 @@ impl Project {
         let job = ExportJob {
             video: self.video.clone(),
             captions: self.captions.clone(),
+            texts: self.texts.clone(),
             duration: self.duration(),
         };
         let events = crate::export::spawn(job, path.clone(), cancel.clone());

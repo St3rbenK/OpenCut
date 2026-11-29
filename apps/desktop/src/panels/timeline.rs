@@ -2,50 +2,540 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, Context, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Window,
+    AnyElement, Bounds, Context, CursorStyle, Entity, FocusHandle, Hsla, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, ScrollWheelEvent, Window,
     canvas, div, prelude::*, px, relative,
 };
 
-use crate::captions::format_timestamp;
+use crate::captions::{CaptionId, Edge, SelectMode, format_timestamp};
 use crate::components::{Button, ButtonSize, ButtonVariant};
-use crate::panels::{on_project, select_caption_on_click};
-use crate::project::Project;
+use crate::panels::on_project;
+use crate::project::{Project, TextTrack};
 use crate::theme::ActiveTheme;
+use crate::video_track::ClipId;
 
-const LABEL_WIDTH: f32 = 72.;
+const LABEL_WIDTH: f32 = 64.;
+const RULER_HEIGHT: f32 = 22.;
+const TEXT_HEIGHT: f32 = 30.;
+const VIDEO_HEIGHT: f32 = 56.;
+const CAPTION_HEIGHT: f32 = 30.;
+const HANDLE_WIDTH: f32 = 7.;
+const MAX_ZOOM: f32 = 40.;
 
-/// The tracks laid out over time. Click or drag anywhere on them to move
-/// the playhead; click a clip or caption to select it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DragKind {
+    Playhead,
+    MoveClip(ClipId),
+    TrimClip(ClipId, Edge),
+    MoveItems(TextTrack),
+    TrimItem(TextTrack, CaptionId, Edge),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    kind: DragKind,
+    /// Mouse x where the drag began.
+    origin: Pixels,
+    /// The time scale is frozen while dragging, so lengths changing under
+    /// the mouse don't rescale the view.
+    span: f64,
+    /// What the dragged thing measured when the drag began: a start time,
+    /// a clip's media start, or a clip's length.
+    start_value: f64,
+    /// Seconds the mouse has moved.
+    moved: f64,
+}
+
+/// The tracks laid out over time, CapCut style: drag on the ruler to move
+/// the playhead, drag clips to reorder them, drag captions and text to move
+/// them, and drag the edges of the selected item to trim it.
 pub(crate) struct Timeline {
     project: Entity<Project>,
-    /// Where the time area was last drawn, to turn clicks into times.
+    focus: FocusHandle,
+    /// Where the (scrolled) time area was last drawn, to turn x into time.
     area: Rc<Cell<Bounds<Pixels>>>,
+    scroll: ScrollHandle,
+    zoom: f32,
+    drag: Option<Drag>,
 }
 
 impl Timeline {
-    pub(crate) fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(project: Entity<Project>, focus: FocusHandle, cx: &mut Context<Self>) -> Self {
         cx.observe(&project, |_, _, cx| cx.notify()).detach();
         Self {
             project,
+            focus,
             area: Rc::new(Cell::new(Bounds::default())),
+            scroll: ScrollHandle::new(),
+            zoom: 1.0,
+            drag: None,
         }
     }
 
-    fn span(project: &Project) -> f64 {
+    fn span(&self, project: &Project) -> f64 {
+        if let Some(drag) = self.drag {
+            return drag.span;
+        }
         // Leave a little room after the end.
-        (project.duration() * 1.05).max(10.0)
+        (project.duration() * 1.1).max(10.0)
     }
 
-    fn seek_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn time_at(&self, x: Pixels, span: f64) -> f64 {
         let area = self.area.get();
         if area.size.width <= px(0.) {
-            return;
+            return 0.0;
         }
-        let fraction = ((position.x - area.origin.x) / area.size.width).clamp(0.0, 1.0) as f64;
-        self.project.update(cx, |project, cx| {
-            let time = fraction * Self::span(project);
-            project.seek(time, cx);
+        (((x - area.origin.x) / area.size.width) as f64 * span).max(0.0)
+    }
+
+    fn seconds_between(&self, from: Pixels, to: Pixels, span: f64) -> f64 {
+        let width = self.area.get().size.width;
+        if width <= px(0.) {
+            return 0.0;
+        }
+        ((to - from) / width) as f64 * span
+    }
+
+    fn begin(&mut self, kind: DragKind, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        let project = self.project.read(cx);
+        let start_value = match kind {
+            DragKind::Playhead => 0.0,
+            DragKind::MoveClip(id) => project
+                .video
+                .placed()
+                .find(|placed| placed.clip.id == id)
+                .map_or(0.0, |placed| placed.start),
+            DragKind::TrimClip(id, edge) => project
+                .video
+                .placed()
+                .find(|placed| placed.clip.id == id)
+                .map_or(0.0, |placed| match edge {
+                    Edge::Start => placed.clip.source_start,
+                    Edge::End => placed.clip.duration,
+                }),
+            DragKind::MoveItems(track) => project
+                .track(track)
+                .selected_captions()
+                .map(|item| item.start)
+                .fold(f64::INFINITY, f64::min),
+            DragKind::TrimItem(track, id, edge) => {
+                project.track(track).get(id).map_or(0.0, |item| match edge {
+                    Edge::Start => item.start,
+                    Edge::End => item.end,
+                })
+            }
+        };
+        let span = self.span(project);
+        self.drag = Some(Drag {
+            kind,
+            origin: event.position.x,
+            span,
+            start_value,
+            moved: 0.0,
         });
+        if kind == DragKind::Playhead {
+            let time = self.time_at(event.position.x, span);
+            self.project.update(cx, |project, cx| project.seek(time, cx));
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            return self.finish(cx);
+        }
+        drag.moved = self.seconds_between(drag.origin, event.position.x, drag.span);
+        self.drag = Some(drag);
+        let time = self.time_at(event.position.x, drag.span);
+        // Each step sets the absolute result from where the drag began, so
+        // clamping never makes the item drift from the mouse.
+        let target = drag.start_value + drag.moved;
+        self.project.update(cx, |project, cx| match drag.kind {
+            DragKind::Playhead => project.seek(time, cx),
+            DragKind::MoveClip(_) => cx.notify(),
+            DragKind::TrimClip(id, edge) => {
+                let current = project
+                    .video
+                    .placed()
+                    .find(|placed| placed.clip.id == id)
+                    .map(|placed| match edge {
+                        Edge::Start => placed.clip.source_start,
+                        Edge::End => placed.clip.duration,
+                    });
+                if let Some(current) = current {
+                    project.trim_clip(id, edge, target - current, cx);
+                }
+            }
+            DragKind::MoveItems(track) => {
+                let current = project
+                    .track(track)
+                    .selected_captions()
+                    .map(|item| item.start)
+                    .fold(f64::INFINITY, f64::min);
+                if current.is_finite() {
+                    project.move_items(track, target - current, cx);
+                }
+            }
+            DragKind::TrimItem(track, id, edge) => {
+                let current = project.track(track).get(id).map(|item| match edge {
+                    Edge::Start => item.start,
+                    Edge::End => item.end,
+                });
+                if let Some(current) = current {
+                    project.trim_item(track, id, edge, target - current, cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn finish(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if let DragKind::MoveClip(id) = drag.kind {
+            if drag.moved.abs() > 1e-3 {
+                self.project.update(cx, |project, cx| {
+                    let index = project.video.drop_index(id, drag.start_value + drag.moved);
+                    project.move_clip(id, index, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.zoom = zoom.clamp(1.0, MAX_ZOOM);
+        cx.notify();
+    }
+
+    /// Edge handles on a selected item, for trimming.
+    fn handles(
+        &self,
+        id: impl Into<gpui::ElementId> + Clone,
+        color: Hsla,
+        on_edge: impl Fn(Edge) -> DragKind + 'static,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let on_edge = Rc::new(on_edge);
+        [Edge::Start, Edge::End].map(|edge| {
+            let on_edge = on_edge.clone();
+            let id: gpui::ElementId = id.clone().into();
+            div()
+                .id(gpui::SharedString::from(format!("{id:?}-edge-{}", edge as usize)))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(HANDLE_WIDTH))
+                .map(|this| match edge {
+                    Edge::Start => this.left_0().rounded_l_sm(),
+                    Edge::End => this.right_0().rounded_r_sm(),
+                })
+                .bg(color)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.begin(on_edge(edge), event, window, cx)
+                    }),
+                )
+                .into_any_element()
+        })
+    }
+
+    fn item_lane(
+        &self,
+        track: TextTrack,
+        height: f32,
+        color: Hsla,
+        fraction: &dyn Fn(f64) -> gpui::DefiniteLength,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = window.theme();
+        let colors = theme.colors;
+        let project = self.project.read(cx);
+        let items: Vec<_> = project
+            .track(track)
+            .captions()
+            .iter()
+            .map(|item| {
+                (
+                    item.id,
+                    item.start,
+                    item.end,
+                    item.text.replace('\n', " "),
+                    project.track(track).is_selected(item.id),
+                )
+            })
+            .collect();
+        let only_one = project.track(track).selection_len() == 1;
+        let lane_id = match track {
+            TextTrack::Captions => "lane-captions",
+            TextTrack::Texts => "lane-texts",
+        };
+
+        let blocks: Vec<AnyElement> = items
+            .into_iter()
+            .map(|(id, start, end, text, selected)| {
+                let handles = (selected && only_one).then(|| {
+                    self.handles(
+                        (lane_id, id),
+                        colors.foreground.opacity(0.85),
+                        move |edge| DragKind::TrimItem(track, id, edge),
+                        cx,
+                    )
+                });
+                div()
+                    .id((lane_id, id))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(fraction(start))
+                    .w(fraction(end - start))
+                    .flex()
+                    .items_center()
+                    .px(px(HANDLE_WIDTH + 2.))
+                    .overflow_hidden()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .cursor(CursorStyle::OpenHand)
+                    .map(|block| {
+                        if selected {
+                            block
+                                .bg(color)
+                                .border_color(colors.foreground)
+                                .text_color(gpui::white())
+                        } else {
+                            block
+                                .bg(color.opacity(0.4))
+                                .border_color(color.opacity(0.7))
+                                .hover(|style| style.bg(color.opacity(0.55)))
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            let mode = SelectMode::from_modifiers(
+                                event.modifiers.shift,
+                                event.modifiers.secondary(),
+                            );
+                            this.project.update(cx, |project, cx| {
+                                project.select_item(track, id, mode, cx);
+                            });
+                            this.begin(DragKind::MoveItems(track), event, window, cx);
+                        }),
+                    )
+                    .child(div().truncate().child(text))
+                    .when_some(handles, |this, handles| this.children(handles))
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id(lane_id)
+            .relative()
+            .h(px(height))
+            .rounded(theme.radius)
+            .bg(colors.muted.opacity(0.6))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    this.project.update(cx, |project, cx| project.clear_selection(cx));
+                }),
+            )
+            .children(blocks)
+            .into_any_element()
+    }
+
+    fn video_lane(
+        &self,
+        fraction: &dyn Fn(f64) -> gpui::DefiniteLength,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = window.theme();
+        let colors = theme.colors;
+        let project = self.project.read(cx);
+        let selected_clip = project.video.selected();
+        let selected_transition = project.selected_transition;
+        let drag = self.drag;
+
+        struct ClipView {
+            id: ClipId,
+            start: f64,
+            duration: f64,
+            name: String,
+            thumbnail: Option<std::sync::Arc<gpui::RenderImage>>,
+            has_transition: bool,
+        }
+        let clips: Vec<ClipView> = project
+            .video
+            .placed()
+            .map(|placed| ClipView {
+                id: placed.clip.id,
+                start: placed.start,
+                duration: placed.clip.duration,
+                name: project
+                    .video
+                    .asset(placed.clip.media)
+                    .map(|asset| asset.name.clone())
+                    .unwrap_or_default(),
+                thumbnail: project.thumbnails.get(&placed.clip.media).cloned(),
+                has_transition: project.video.transition_after(placed.clip.id).is_some(),
+            })
+            .collect();
+        let count = clips.len();
+
+        let mut children: Vec<AnyElement> = Vec::new();
+        for (index, clip) in clips.iter().enumerate() {
+            let id = clip.id;
+            let selected = selected_clip == Some(id);
+            let dragging = matches!(drag, Some(Drag { kind: DragKind::MoveClip(dragged), .. }) if dragged == id);
+            let start = match drag {
+                Some(drag) if dragging => (drag.start_value + drag.moved).max(0.0),
+                _ => clip.start,
+            };
+            let handles = (selected && !dragging).then(|| {
+                self.handles(
+                    ("clip-handle", id),
+                    gpui::white().opacity(0.9),
+                    move |edge| DragKind::TrimClip(id, edge),
+                    cx,
+                )
+            });
+            children.push(
+                div()
+                    .id(("clip", id))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(fraction(start))
+                    .w(fraction(clip.duration))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .rounded(theme.radius)
+                    .border_2()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .cursor(CursorStyle::OpenHand)
+                    .bg(colors.chart_1.opacity(0.5))
+                    .border_color(if selected {
+                        gpui::white()
+                    } else {
+                        colors.chart_1.opacity(0.8)
+                    })
+                    .when(dragging, |this| this.opacity(0.75).shadow_lg())
+                    .when_some(clip.thumbnail.clone(), |this, image| {
+                        this.child(
+                            gpui::img(image)
+                                .flex_none()
+                                .h_full()
+                                .w(px(72.))
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                    })
+                    .child(div().px_1().truncate().child(clip.name.clone()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.project
+                                .update(cx, |project, cx| project.select_clip(id, cx));
+                            this.begin(DragKind::MoveClip(id), event, window, cx);
+                        }),
+                    )
+                    .when_some(handles, |this, handles| this.children(handles))
+                    .into_any_element(),
+            );
+
+            // The transition button on the cut after this clip.
+            if index + 1 < count && drag.is_none_or(|drag| !matches!(drag.kind, DragKind::MoveClip(_))) {
+                let cut = clip.start + clip.duration;
+                let active = selected_transition == Some(id);
+                children.push(
+                    div()
+                        .id(("transition", id))
+                        .absolute()
+                        .top(px(VIDEO_HEIGHT / 2. - 10.))
+                        .left(fraction(cut))
+                        .ml(px(-10.))
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .border_1()
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .map(|this| {
+                            if active {
+                                this.bg(colors.primary)
+                                    .text_color(colors.primary_foreground)
+                                    .border_color(gpui::white())
+                            } else if clip.has_transition {
+                                this.bg(colors.chart_3)
+                                    .text_color(gpui::white())
+                                    .border_color(gpui::white().opacity(0.6))
+                            } else {
+                                this.bg(colors.card)
+                                    .text_color(colors.foreground)
+                                    .border_color(colors.border)
+                                    .hover(|style| style.bg(colors.muted))
+                            }
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                window.focus(&this.focus);
+                                cx.stop_propagation();
+                                this.project
+                                    .update(cx, |project, cx| project.select_transition(id, cx));
+                            }),
+                        )
+                        .child(if clip.has_transition { "⧓" } else { "+" })
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let empty = count == 0;
+        div()
+            .id("lane-video")
+            .relative()
+            .h(px(VIDEO_HEIGHT))
+            .rounded(theme.radius)
+            .bg(colors.muted)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    this.project.update(cx, |project, cx| project.clear_selection(cx));
+                }),
+            )
+            .when(empty, |this| {
+                this.child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child("Import media to start: it lands here, on the main track."),
+                )
+            })
+            .children(children)
+            .into_any_element()
     }
 }
 
@@ -54,12 +544,17 @@ impl Render for Timeline {
         let theme = window.theme();
         let colors = theme.colors;
         let project = self.project.read(cx);
-        let span = Self::span(project);
-        let fraction = |time: f64| relative((time / span) as f32);
+        let span = self.span(project);
+        let playhead = project.playhead;
+        let playing = project.is_playing();
+        let exporting = project.export_progress();
+        let fraction = move |time: f64| relative((time / span) as f32);
 
-        let tick_step = [1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0]
+        // Ticks a readable distance apart at this zoom.
+        let visible = span / self.zoom as f64;
+        let tick_step = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0]
             .into_iter()
-            .find(|step| span / step <= 12.0)
+            .find(|step| visible / step <= 12.0)
             .unwrap_or(1800.0);
         let ticks = (0..=(span / tick_step) as usize).map(|index| {
             let time = index as f64 * tick_step;
@@ -70,102 +565,17 @@ impl Render for Timeline {
                 .h_full()
                 .pl_1()
                 .border_l_1()
-                .border_color(colors.border)
+                .border_color(colors.muted_foreground.opacity(0.4))
                 .text_size(px(10.))
                 .text_color(colors.muted_foreground)
                 .child(format_timestamp(time))
         });
 
-        let selected_clip = project.video.selected();
-        let clips = project.video.placed().map(|placed| {
-            let id = placed.clip.id;
-            let selected = selected_clip == Some(id);
-            let name = project
-                .video
-                .asset(placed.clip.media)
-                .map(|asset| asset.name.clone())
-                .unwrap_or_default();
-            let thumbnail = project.thumbnails.get(&placed.clip.media).cloned();
-            div()
-                .id(("clip", id))
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(fraction(placed.start))
-                .w(fraction(placed.clip.duration))
-                .flex()
-                .items_center()
-                .gap_1()
-                .overflow_hidden()
-                .rounded(theme.radius)
-                .border_2()
-                .text_xs()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .bg(colors.chart_1.opacity(0.45))
-                .border_color(if selected {
-                    colors.foreground
-                } else {
-                    colors.chart_1.opacity(0.8)
-                })
-                .when_some(thumbnail, |this, image| {
-                    this.child(
-                        gpui::img(image)
-                            .flex_none()
-                            .h_full()
-                            .w(px(64.))
-                            .object_fit(gpui::ObjectFit::Cover),
-                    )
-                })
-                .child(div().px_1().truncate().child(name))
-                .on_click({
-                    let project = self.project.clone();
-                    move |_, _, cx| {
-                        project.update(cx, |project, cx| project.select_clip(id, cx));
-                    }
-                })
-        });
+        let text_lane = self.item_lane(TextTrack::Texts, TEXT_HEIGHT, colors.chart_4, &fraction, window, cx);
+        let video_lane = self.video_lane(&fraction, window, cx);
+        let caption_lane =
+            self.item_lane(TextTrack::Captions, CAPTION_HEIGHT, colors.chart_2, &fraction, window, cx);
 
-        let captions = project.captions.captions().iter().map(|caption| {
-            let selected = project.captions.is_selected(caption.id);
-            div()
-                .id(("timeline-caption", caption.id))
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(fraction(caption.start))
-                .w(fraction(caption.end - caption.start))
-                .px_1()
-                .overflow_hidden()
-                .rounded(theme.radius)
-                .border_1()
-                .text_xs()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .map(|block| {
-                    if selected {
-                        block
-                            .bg(colors.chart_2)
-                            .border_color(colors.ring)
-                            .text_color(colors.primary_foreground)
-                    } else {
-                        block
-                            .bg(colors.chart_2.opacity(0.35))
-                            .border_color(colors.chart_2.opacity(0.6))
-                            .hover(|style| style.bg(colors.chart_2.opacity(0.5)))
-                    }
-                })
-                .on_click(select_caption_on_click(&self.project, caption.id))
-                .child(caption.text.replace('\n', " "))
-        });
-
-        let lane = |height: f32| {
-            div()
-                .relative()
-                .h(px(height))
-                .rounded(theme.radius)
-                .bg(colors.muted)
-        };
         let label = |text: &'static str, height: f32| {
             div()
                 .h(px(height))
@@ -176,8 +586,7 @@ impl Render for Timeline {
                 .child(text)
         };
         let area = self.area.clone();
-        let playing = project.is_playing();
-        let exporting = project.export_progress();
+        let zoom = self.zoom;
 
         div()
             .flex()
@@ -196,9 +605,7 @@ impl Render for Timeline {
                         Button::new("timeline-play", if playing { "Pause" } else { "Play" })
                             .size(ButtonSize::Small)
                             .variant(ButtonVariant::Outline)
-                            .on_click(on_project(&self.project, |project, cx| {
-                                project.toggle_play(cx)
-                            })),
+                            .on_click(on_project(&self.project, |project, cx| project.toggle_play(cx))),
                     )
                     .child(
                         Button::new("split", "Split (S)")
@@ -212,9 +619,34 @@ impl Render for Timeline {
                         Button::new("delete", "Delete")
                             .size(ButtonSize::Small)
                             .variant(ButtonVariant::Outline)
-                            .on_click(on_project(&self.project, |project, cx| {
-                                project.delete_selected(cx)
-                            })),
+                            .on_click(on_project(&self.project, |project, cx| project.delete_selected(cx))),
+                    )
+                    .child(div().w(px(12.)))
+                    .child(
+                        Button::new("zoom-out", "−")
+                            .size(ButtonSize::IconSmall)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_zoom(this.zoom / 1.5, cx))),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .text_center()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(format!("{:.0}%", zoom * 100.0)),
+                    )
+                    .child(
+                        Button::new("zoom-in", "+")
+                            .size(ButtonSize::IconSmall)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_zoom(this.zoom * 1.5, cx))),
+                    )
+                    .child(
+                        Button::new("zoom-fit", "Fit")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_zoom(1.0, cx))),
                     )
                     .child(div().flex_1())
                     .map(|this| match exporting {
@@ -252,15 +684,15 @@ impl Render for Timeline {
                         None => this.child(
                             Button::new("export", "Export video")
                                 .size(ButtonSize::Small)
-                                .on_click(on_project(&self.project, |project, cx| {
-                                    project.export(cx)
-                                })),
+                                .on_click(on_project(&self.project, |project, cx| project.export(cx))),
                         ),
                     }),
             )
             .child(
                 div()
                     .flex()
+                    .flex_1()
+                    .min_h_0()
                     .gap_2()
                     .child(
                         div()
@@ -268,45 +700,90 @@ impl Render for Timeline {
                             .flex_col()
                             .gap_1()
                             .w(px(LABEL_WIDTH))
-                            .child(label("", 18.))
-                            .child(label("Video", 52.))
-                            .child(label("Captions", 36.)),
+                            .child(label("", RULER_HEIGHT))
+                            .child(label("Text", TEXT_HEIGHT))
+                            .child(label("Video", VIDEO_HEIGHT))
+                            .child(label("Captions", CAPTION_HEIGHT)),
                     )
                     .child(
                         div()
-                            .id("timeline-area")
-                            .relative()
+                            .id("tracks-scroll")
                             .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                canvas(move |bounds, _, _| area.set(bounds), |_, _, _, _| {})
-                                    .absolute()
-                                    .size_full(),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                    this.seek_to(event.position, cx)
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                                if event.dragging() {
-                                    this.seek_to(event.position, cx)
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.scroll)
+                            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                                // Cmd/Ctrl + wheel zooms, like CapCut.
+                                if event.modifiers.secondary() {
+                                    let dy = event.delta.pixel_delta(window.line_height()).y;
+                                    let factor = if dy > px(0.) { 1.1 } else { 1.0 / 1.1 };
+                                    this.set_zoom(this.zoom * factor, cx);
+                                    cx.stop_propagation();
                                 }
                             }))
-                            .child(div().relative().h(px(18.)).children(ticks))
-                            .child(lane(52.).children(clips))
-                            .child(lane(36.).children(captions))
                             .child(
                                 div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(fraction(project.playhead))
-                                    .w(px(2.))
-                                    .bg(colors.destructive),
+                                    .id("timeline-content")
+                                    .relative()
+                                    .w(relative(zoom))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        canvas(move |bounds, _, _| area.set(bounds), |_, _, _, _| {})
+                                            .absolute()
+                                            .size_full(),
+                                    )
+                                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                        this.drag_to(event, cx)
+                                    }))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish(cx)),
+                                    )
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish(cx)),
+                                    )
+                                    // The ruler: hold and drag here to move the playhead.
+                                    .child(
+                                        div()
+                                            .id("ruler")
+                                            .relative()
+                                            .h(px(RULER_HEIGHT))
+                                            .cursor(CursorStyle::ResizeLeftRight)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                                    this.begin(DragKind::Playhead, event, window, cx)
+                                                }),
+                                            )
+                                            .children(ticks),
+                                    )
+                                    .child(text_lane)
+                                    .child(video_lane)
+                                    .child(caption_lane)
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(fraction(playhead))
+                                            .ml(px(-1.))
+                                            .w(px(2.))
+                                            .bg(colors.foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(fraction(playhead))
+                                            .ml(px(-6.))
+                                            .w(px(12.))
+                                            .h(px(14.))
+                                            .rounded_b_md()
+                                            .bg(colors.foreground),
+                                    ),
                             ),
                     ),
             )

@@ -1,36 +1,21 @@
-use gpui::{App, Context, Entity, FocusHandle, KeyBinding, Window, actions, div, prelude::*};
+use gpui::{
+    App, Context, Entity, FocusHandle, KeyBinding, KeyDownEvent, Window, actions, div, prelude::*,
+};
 
 use crate::panels::{Browser, Inspector, Preview, Timeline};
 use crate::project::Project;
 use crate::theme::ActiveTheme;
 
-actions!(
-    opencut,
-    [
-        SelectAllCaptions,
-        ClearSelection,
-        DeleteSelected,
-        TogglePlayback,
-        SplitClip,
-        StepBack,
-        StepForward,
-    ]
-);
+actions!(opencut, [SelectAll, SplitClip]);
 
 const KEY_CONTEXT: &str = "Shell";
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("secondary-a", SelectAllCaptions, Some(KEY_CONTEXT)),
-        KeyBinding::new("escape", ClearSelection, Some(KEY_CONTEXT)),
-        KeyBinding::new("backspace", DeleteSelected, Some(KEY_CONTEXT)),
-        KeyBinding::new("delete", DeleteSelected, Some(KEY_CONTEXT)),
-        KeyBinding::new("space", TogglePlayback, Some(KEY_CONTEXT)),
-        KeyBinding::new("s", SplitClip, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-a", SelectAll, Some(KEY_CONTEXT)),
         KeyBinding::new("secondary-b", SplitClip, Some(KEY_CONTEXT)),
-        KeyBinding::new("left", StepBack, Some(KEY_CONTEXT)),
-        KeyBinding::new("right", StepForward, Some(KEY_CONTEXT)),
     ]);
+    crate::components::bind_text_input_keys(cx);
 }
 
 // Panels are entities created once in `new`, not via `cx.new` inline in
@@ -61,12 +46,12 @@ impl Shell {
         window.focus(&focus_handle);
 
         Self {
-            focus_handle,
             browser: cx.new(|cx| Browser::new(project.clone(), cx)),
-            preview: cx.new(|cx| Preview::new(project.clone(), cx)),
+            preview: cx.new(|cx| Preview::new(project.clone(), focus_handle.clone(), cx)),
             inspector: cx.new(|cx| Inspector::new(project.clone(), cx)),
-            timeline: cx.new(|cx| Timeline::new(project.clone(), cx)),
+            timeline: cx.new(|cx| Timeline::new(project.clone(), focus_handle.clone(), cx)),
             project,
+            focus_handle,
         }
     }
 
@@ -86,34 +71,63 @@ impl Render for Shell {
         div()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &SelectAllCaptions, _, cx| {
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                 this.with_project(cx, |project, cx| {
-                    project.captions.select_all();
-                    project.video.select(None);
+                    let texts = project.texts.selection_len() > 0;
+                    project.clear_selection(cx);
+                    if texts {
+                        project.texts.select_all();
+                    } else {
+                        project.captions.select_all();
+                    }
                     cx.notify();
                 })
-            }))
-            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
-                this.with_project(cx, |project, cx| {
-                    project.captions.clear_selection();
-                    project.video.select(None);
-                    cx.notify();
-                })
-            }))
-            .on_action(cx.listener(|this, _: &DeleteSelected, _, cx| {
-                this.with_project(cx, |project, cx| project.delete_selected(cx))
-            }))
-            .on_action(cx.listener(|this, _: &TogglePlayback, _, cx| {
-                this.with_project(cx, |project, cx| project.toggle_play(cx))
             }))
             .on_action(cx.listener(|this, _: &SplitClip, _, cx| {
                 this.with_project(cx, |project, cx| project.split_at_playhead(cx))
             }))
-            .on_action(cx.listener(|this, _: &StepBack, _, cx| {
-                this.with_project(cx, |project, cx| project.seek(project.playhead - 1.0, cx))
-            }))
-            .on_action(cx.listener(|this, _: &StepForward, _, cx| {
-                this.with_project(cx, |project, cx| project.seek(project.playhead + 1.0, cx))
+            // Single-key shortcuts only when no text field has the keyboard,
+            // so typing never splits a clip or starts playback.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.focus_handle.is_focused(window) {
+                    return;
+                }
+                let keystroke = &event.keystroke;
+                let modifiers = keystroke.modifiers;
+                if modifiers.platform || modifiers.control || modifiers.alt {
+                    return;
+                }
+                let step = if modifiers.shift { 0.1 } else { 1.0 };
+                let handled = match keystroke.key.as_str() {
+                    "space" => {
+                        this.with_project(cx, |project, cx| project.toggle_play(cx));
+                        true
+                    }
+                    "s" => {
+                        this.with_project(cx, |project, cx| project.split_at_playhead(cx));
+                        true
+                    }
+                    "backspace" | "delete" => {
+                        this.with_project(cx, |project, cx| project.delete_selected(cx));
+                        true
+                    }
+                    "escape" => {
+                        this.with_project(cx, |project, cx| project.clear_selection(cx));
+                        true
+                    }
+                    "left" => {
+                        this.with_project(cx, |project, cx| project.seek(project.playhead - step, cx));
+                        true
+                    }
+                    "right" => {
+                        this.with_project(cx, |project, cx| project.seek(project.playhead + step, cx));
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    cx.stop_propagation();
+                }
             }))
             .flex()
             .flex_col()

@@ -2,16 +2,16 @@
 //! and centered on black) with its captions drawn on top, and the sound is
 //! the video track's audio, as playback hears it.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use media::{EncodeSettings, Encoder, VideoDecoder};
+use media::{EncodeSettings, Encoder};
 
 use crate::audio::TrackAudio;
 use crate::caption_render::CaptionPainter;
 use crate::captions::CaptionTrack;
+use crate::render::Decoders;
 use crate::video_track::VideoTrack;
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -28,6 +28,7 @@ pub(crate) enum ExportEvent {
 pub(crate) struct ExportJob {
     pub video: VideoTrack,
     pub captions: CaptionTrack,
+    pub texts: CaptionTrack,
     pub duration: f64,
 }
 
@@ -100,11 +101,10 @@ fn run(
     let frames = (job.duration * fps).ceil() as u64;
 
     let painter = CaptionPainter::new();
-    let mut decoders: HashMap<PathBuf, VideoDecoder> = HashMap::new();
+    let mut decoders = Decoders::new((width, height), true);
     let mut audio = TrackAudio::new(job.video.audio_plan(0.0), SAMPLE_RATE);
     let mut audio_buffer: Vec<f32> = Vec::new();
     let mut audio_written: u64 = 0;
-    let mut canvas = vec![0u8; width as usize * height as usize * 4];
 
     for index in 0..frames {
         if cancel.load(Ordering::SeqCst) {
@@ -112,26 +112,14 @@ fn run(
         }
         let time = index as f64 / fps;
 
-        // Black, then the clip's frame, then captions.
-        for pixel in canvas.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[0, 0, 0, 255]);
-        }
-        if let Some(placed) = job.video.clip_at(time) {
-            let asset = job.video.asset(placed.clip.media);
-            if let Some(asset) = asset.filter(|asset| asset.info.video.is_some()) {
-                if !decoders.contains_key(&asset.path) {
-                    let decoder = VideoDecoder::open(&asset.path, width, height)
-                        .map_err(|error| format!("Could not read {}: {error}", asset.name))?
-                        .with_upscale();
-                    decoders.insert(asset.path.clone(), decoder);
-                }
-                let decoder = decoders.get_mut(&asset.path).expect("just inserted");
-                if let Ok(Some(frame)) = decoder.frame_at(placed.source_time(time)) {
-                    blit_centered(&mut canvas, width, height, &frame);
-                }
-            }
-        }
-        painter.draw(&mut canvas, width, height, job.captions.active_at(time));
+        // The clips (with any transition), then captions and text on top.
+        let mut canvas = decoders.render(&job.video.frame_plan(time));
+        painter.draw(
+            &mut canvas,
+            width,
+            height,
+            job.captions.active_at(time).chain(job.texts.active_at(time)),
+        );
         encoder
             .write_video(&canvas)
             .map_err(|error| format!("Could not encode video: {error}"))?;
@@ -165,19 +153,6 @@ fn run(
     Ok(name)
 }
 
-fn blit_centered(canvas: &mut [u8], width: u32, height: u32, frame: &media::VideoFrame) {
-    let w = frame.width.min(width) as usize;
-    let h = frame.height.min(height) as usize;
-    let left = (width as usize - w) / 2;
-    let top = (height as usize - h) / 2;
-    let source_row = frame.width as usize * 4;
-    for y in 0..h {
-        let src = &frame.bgra[y * source_row..y * source_row + w * 4];
-        let start = ((top + y) * width as usize + left) * 4;
-        canvas[start..start + w * 4].copy_from_slice(src);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,13 +183,13 @@ mod tests {
         captions.replace_all(vec![(0.0, 2.0, "Hi".into())]);
         captions.select_all();
         captions.apply_style(crate::captions::StyleChange::Color(0x00FF00));
-        let _ = CaptionStyle::default();
 
         let out = std::env::temp_dir().join(format!("opencut-export-{}.mp4", std::process::id()));
         let job = ExportJob {
             duration: video.duration(),
             video,
             captions,
+            texts: CaptionTrack::default(),
         };
         let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
         let encoder = loop {
@@ -233,7 +208,7 @@ mod tests {
         assert_eq!((size.width, size.height), (160, 90));
 
         // Red, then blue straight after the cut: the green second is gone.
-        let mut decoder = VideoDecoder::open(&out, 160, 90).unwrap();
+        let mut decoder = media::VideoDecoder::open(&out, 160, 90).unwrap();
         let mut corner = |time: f64| {
             let frame = decoder.frame_at(time).unwrap().unwrap();
             let [b, g, r] = [frame.bgra[0], frame.bgra[1], frame.bgra[2]];
@@ -250,6 +225,71 @@ mod tests {
             peak = samples.iter().fold(peak, |p, s| p.max(s.abs()));
         }
         assert!(peak > 0.05, "{peak}");
+        let _ = std::fs::remove_file(out);
+    }
+
+    /// Red then blue with a one-second dissolve, plus a text item: the
+    /// frame on the cut is a mix of both, and the text is burned in.
+    #[test]
+    fn exports_transitions_and_text() {
+        use crate::video_track::{Transition, TransitionKind};
+
+        let path = fixture();
+        let info = media::probe(&path).unwrap();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path, info);
+        video.append(id);
+        video.split_at(1.0);
+        video.split_at(2.0);
+        let green = video.clip_at(1.5).unwrap().clip.id;
+        video.select(Some(green));
+        video.delete_selected();
+        let red = video.clip_at(0.5).unwrap().clip.id;
+        video.set_transition(
+            red,
+            Some(Transition {
+                kind: TransitionKind::Dissolve,
+                duration: 1.0,
+            }),
+        );
+
+        let mut texts = CaptionTrack::default();
+        let style = CaptionStyle {
+            color: 0x00FF00,
+            background: false,
+            font_size: 150.0,
+            ..CaptionStyle::default()
+        };
+        texts.add_text(0.0, 2.0, "OK".into(), style, (0.5, 0.5));
+
+        let out = std::env::temp_dir().join(format!("opencut-transition-{}.mp4", std::process::id()));
+        let job = ExportJob {
+            duration: video.duration(),
+            video,
+            captions: CaptionTrack::default(),
+            texts,
+        };
+        let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
+        loop {
+            match events.recv().unwrap() {
+                ExportEvent::Done { .. } => break,
+                ExportEvent::Failed(error) => panic!("{error}"),
+                ExportEvent::Progress(_) => {}
+            }
+        }
+
+        let mut decoder = media::VideoDecoder::open(&out, 160, 90).unwrap();
+        // The corner, away from the text, right on the cut: red and blue mixed.
+        let frame = decoder.frame_at(1.0).unwrap().unwrap();
+        let [b, g, r] = [frame.bgra[0], frame.bgra[1], frame.bgra[2]];
+        assert!(r > 60 && b > 60 && g < 60, "expected a red/blue mix, got {r} {g} {b}");
+        // Some green text pixels in the middle of the frame.
+        let green_pixels = frame
+            .bgra
+            .chunks_exact(4)
+            .filter(|p| p[1] > 150 && p[0] < 120 && p[2] < 120)
+            .count();
+        assert!(green_pixels > 20, "{green_pixels}");
         let _ = std::fs::remove_file(out);
     }
 }

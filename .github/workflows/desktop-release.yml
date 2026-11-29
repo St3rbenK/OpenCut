@@ -180,14 +180,16 @@ jobs:
           body: |
             OpenCut desktop app, built with GPUI (100% Rust), decoding with FFmpeg.
 
-            **What it does**
-            - Import videos and audio (mp4, mov, mkv, webm, mp3…). They go to the end of the timeline.
-            - Play with sound (Space), scrub by clicking or dragging on the timeline, ←/→ to move 1 s.
-            - Split a clip at the playhead (S or Cmd/Ctrl-B) and delete clips (Backspace); later clips close the gap.
-            - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove,
-              Cmd/Ctrl-A for all) and change font size, color, bold, italic, background and position together.
-              Import and export `.srt`.
-            - **Export video**: renders the timeline to an MP4 (H.264 + AAC) with the captions burned in.
+            **What it does** (the timeline works like CapCut's)
+            - Import videos and audio; they go to the end of the main track.
+            - Hold and drag on the ruler to move the playhead; Space plays with sound.
+            - Drag clips to reorder them; drag captions and text to move them; drag the edges of the selected item to trim it.
+            - Split (S) and delete (Backspace).
+            - Transitions on any cut: dissolve, fade to black, wipe, slide.
+            - Text: add titles and labels, type them in the inspector, drag them in the preview.
+            - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove)
+              and change font size, color, bold, italic, background and position together. Import and export `.srt`.
+            - **Export video**: an MP4 (H.264 + AAC) with transitions, text and captions burned in.
 
             **Downloads**
             - macOS 11+ (Apple silicon + Intel): `.dmg` or `.zip`

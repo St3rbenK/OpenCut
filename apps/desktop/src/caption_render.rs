@@ -71,6 +71,7 @@ impl CaptionPainter {
         Self { faces }
     }
 
+    #[cfg(test)]
     pub(crate) fn has_font(&self) -> bool {
         self.faces[0].is_some()
     }
@@ -89,6 +90,15 @@ impl CaptionPainter {
         let mut slots: [Vec<Block>; 3] = Default::default();
         for caption in captions {
             if let Some(block) = self.layout(caption, k, max_text_width) {
+                // Text items sit centered on their own point.
+                if let Some((ax, ay)) = caption.anchor {
+                    let x = (ax * width as f32 - block.width / 2.0)
+                        .clamp(0.0, (width as f32 - block.width).max(0.0));
+                    let y = (ay * height as f32 - block.height / 2.0)
+                        .clamp(0.0, (height as f32 - block.height).max(0.0));
+                    self.paint(bgra, width, height, &block, x, y, k);
+                    continue;
+                }
                 let slot = match caption.style.position {
                     CaptionPosition::Top => 0,
                     CaptionPosition::Middle => 1,

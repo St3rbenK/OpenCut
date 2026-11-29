@@ -14,6 +14,7 @@ mod export;
 mod frames;
 mod panels;
 mod project;
+mod render;
 mod shell;
 mod theme;
 mod video_track;

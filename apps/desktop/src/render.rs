@@ -1,0 +1,192 @@
+//! Builds a timeline frame from decoded video: each source fit and
+//! centered on black, and during a transition the two blended. The preview
+//! and the export both use this, so they show the same picture.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use media::{VideoDecoder, VideoFrame};
+
+use crate::video_track::{FramePlan, FrameSource, TransitionKind};
+
+/// Open decoders, one per file and side of a transition (so a transition
+/// within one file doesn't seek back and forth).
+pub(crate) struct Decoders {
+    size: (u32, u32),
+    upscale: bool,
+    open: HashMap<(PathBuf, u8), VideoDecoder>,
+}
+
+impl Decoders {
+    pub(crate) fn new(size: (u32, u32), upscale: bool) -> Self {
+        Self {
+            size,
+            upscale,
+            open: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn frame(&mut self, source: &FrameSource, side: u8) -> Option<VideoFrame> {
+        let key = (source.path.clone(), side);
+        if !self.open.contains_key(&key) {
+            if self.open.len() >= 8 {
+                self.open.clear();
+            }
+            let decoder = VideoDecoder::open(&source.path, self.size.0, self.size.1).ok()?;
+            let decoder = if self.upscale {
+                decoder.with_upscale()
+            } else {
+                decoder
+            };
+            self.open.insert(key.clone(), decoder);
+        }
+        self.open.get_mut(&key)?.frame_at(source.time).ok().flatten()
+    }
+
+    /// The finished frame for `plan`, BGRA at the decoders' size.
+    pub(crate) fn render(&mut self, plan: &FramePlan) -> Vec<u8> {
+        let (width, height) = self.size;
+        match plan {
+            FramePlan::Black => layer(width, height, None),
+            FramePlan::Single(source) => {
+                let frame = self.frame(source, 0);
+                layer(width, height, frame.as_ref())
+            }
+            FramePlan::Blend {
+                from,
+                to,
+                kind,
+                progress,
+            } => {
+                let from = from.as_ref().and_then(|source| self.frame(source, 0));
+                let to = to.as_ref().and_then(|source| self.frame(source, 1));
+                let a = layer(width, height, from.as_ref());
+                let b = layer(width, height, to.as_ref());
+                blend(*kind, *progress, &a, &b, width, height)
+            }
+        }
+    }
+}
+
+/// Black with `frame` centered on it.
+pub(crate) fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<u8> {
+    let mut canvas = [0u8, 0, 0, 255].repeat(width as usize * height as usize);
+    let Some(frame) = frame else {
+        return canvas;
+    };
+    let w = frame.width.min(width) as usize;
+    let h = frame.height.min(height) as usize;
+    let left = (width as usize - w) / 2;
+    let top = (height as usize - h) / 2;
+    let source_row = frame.width as usize * 4;
+    for y in 0..h {
+        let src = &frame.bgra[y * source_row..y * source_row + w * 4];
+        let start = ((top + y) * width as usize + left) * 4;
+        canvas[start..start + w * 4].copy_from_slice(src);
+    }
+    canvas
+}
+
+/// `a` giving way to `b` at `progress` (0 → 1).
+pub(crate) fn blend(
+    kind: TransitionKind,
+    progress: f32,
+    a: &[u8],
+    b: &[u8],
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let p = progress.clamp(0.0, 1.0);
+    let (w, h) = (width as usize, height as usize);
+    match kind {
+        TransitionKind::Dissolve => mix(a, b, p),
+        TransitionKind::FadeBlack => {
+            let black = [0u8, 0, 0, 255].repeat(w * h);
+            if p < 0.5 {
+                mix(a, &black, p * 2.0)
+            } else {
+                mix(&black, b, p * 2.0 - 1.0)
+            }
+        }
+        TransitionKind::WipeLeft => {
+            // `b` is revealed from the left edge.
+            let edge = (p * w as f32).round() as usize;
+            let mut out = a.to_vec();
+            for y in 0..h {
+                let row = y * w * 4;
+                out[row..row + edge * 4].copy_from_slice(&b[row..row + edge * 4]);
+            }
+            out
+        }
+        TransitionKind::SlideLeft => {
+            // `a` slides out to the left as `b` pushes in from the right.
+            let shift = (p * w as f32).round() as usize;
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let row = y * w * 4;
+                let keep = w - shift;
+                out[row..row + keep * 4].copy_from_slice(&a[row + shift * 4..row + w * 4]);
+                out[row + keep * 4..row + w * 4].copy_from_slice(&b[row..row + shift * 4]);
+            }
+            out
+        }
+    }
+}
+
+fn mix(a: &[u8], b: &[u8], t: f32) -> Vec<u8> {
+    let t = (t.clamp(0.0, 1.0) * 256.0) as u32;
+    a.iter()
+        .zip(b)
+        .map(|(&a, &b)| ((a as u32 * (256 - t) + b as u32 * t) >> 8) as u8)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(value: u8, w: usize, h: usize) -> Vec<u8> {
+        [value, value, value, 255].repeat(w * h)
+    }
+
+    #[test]
+    fn blends_match_their_names() {
+        let (w, h) = (10, 2);
+        let a = solid(0, w, h);
+        let b = solid(200, w, h);
+        let at = |out: &[u8], x: usize| out[x * 4];
+
+        let half = blend(TransitionKind::Dissolve, 0.5, &a, &b, w as u32, h as u32);
+        assert_eq!(at(&half, 5), 100);
+
+        let fade = blend(TransitionKind::FadeBlack, 0.5, &b, &b, w as u32, h as u32);
+        assert_eq!(at(&fade, 5), 0, "black in the middle");
+
+        let wipe = blend(TransitionKind::WipeLeft, 0.3, &a, &b, w as u32, h as u32);
+        assert_eq!((at(&wipe, 2), at(&wipe, 3)), (200, 0));
+
+        let mut ramp = vec![0u8; w * h * 4];
+        for x in 0..w {
+            ramp[x * 4] = x as u8;
+        }
+        let slide = blend(TransitionKind::SlideLeft, 0.2, &ramp, &b, w as u32, 1);
+        assert_eq!((at(&slide, 0), at(&slide, 7), at(&slide, 8)), (2, 9, 200));
+    }
+
+    #[test]
+    fn layer_centers_the_frame() {
+        let frame = VideoFrame {
+            width: 2,
+            height: 2,
+            bgra: [9u8, 9, 9, 255].repeat(4),
+            time: 0.0,
+        };
+        let out = layer(4, 2, Some(&frame));
+        let px = |x: usize| out[x * 4];
+        assert_eq!((px(0), px(1), px(2), px(3)), (0, 9, 9, 0));
+    }
+}

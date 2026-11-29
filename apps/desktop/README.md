@@ -7,10 +7,17 @@ Built with [GPUI](https://www.gpui.rs).
 
 ## Editing
 
-- **Media → Import media** adds videos or audio to the library and the end of the video track (files passed on the command line open too).
-- **Space** plays with sound; click or drag on the timeline to scrub; ←/→ move one second.
-- **S** (or Cmd/Ctrl-B) splits the clip under the playhead; **Backspace** deletes the selected clip and later clips close the gap.
-- **Export video** renders the timeline to an MP4 with the captions burned in: H.264 from the system encoder (VideoToolbox on macOS, Media Foundation on Windows), falling back to MPEG-4 where there is none, and AAC sound. Size and frame rate follow the first clip, up to 1080p.
+The timeline works like CapCut's:
+
+- **Media → Import media** adds videos or audio to the library and the end of the main video track (files passed on the command line open too).
+- **Ruler**: hold the mouse on the time numbers and drag to move the playhead. **Space** plays with sound; ←/→ move 1 s (Shift: 0.1 s).
+- **Move**: drag a clip to reorder it on the main track (it stays gap-free); drag captions or text to move them in time. Several selected captions move together.
+- **Trim**: select a clip, caption or text and drag its edges.
+- **S** (or Cmd/Ctrl-B) splits the clip under the playhead; **Backspace** deletes what is selected.
+- **Transitions**: click the square on a cut between two clips. Dissolve, fade to black, wipe or slide, 0.1–3 s, set in the inspector.
+- **Text**: the Text tab adds a text, title or label at the playhead. Type its words in the inspector, style it like captions, and drag it in the preview to place it.
+- **Zoom**: the −/+ buttons or Cmd/Ctrl + scroll; the tracks scroll sideways.
+- **Export video** renders the timeline to an MP4 with transitions, text and captions burned in: H.264 from the system encoder (VideoToolbox on macOS, Media Foundation on Windows), falling back to MPEG-4 where there is none, and AAC sound. Size and frame rate follow the first clip, up to 1080p.
 
 ## Captions
 

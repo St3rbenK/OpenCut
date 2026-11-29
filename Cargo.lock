@@ -3861,6 +3861,7 @@ dependencies = [
  "gpui",
  "image",
  "opencut-media",
+ "unicode-segmentation",
 ]
 
 [[package]]

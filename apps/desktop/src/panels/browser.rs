@@ -5,12 +5,13 @@ use gpui::{
 use crate::captions::{format_timestamp, srt};
 use crate::components::{Button, ButtonSize, ButtonVariant, Label, Separator};
 use crate::panels::{format_duration, on_project, select_caption_on_click};
-use crate::project::Project;
+use crate::project::{Project, TextPreset};
 use crate::theme::ActiveTheme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Media,
+    Text,
     Captions,
 }
 
@@ -214,6 +215,56 @@ impl Browser {
             )
     }
 
+    fn text_tab(&self, window: &mut Window) -> impl IntoElement {
+        let theme = window.theme();
+        let colors = theme.colors;
+        let presets = TextPreset::ALL.map(|preset| {
+            div()
+                .id(preset.label())
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(56.))
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(colors.border)
+                .bg(gpui::black())
+                .cursor_pointer()
+                .hover(|style| style.border_color(colors.ring))
+                .map(|this| match preset {
+                    TextPreset::Plain => this.text_color(gpui::white()).text_sm().child("Default text"),
+                    TextPreset::Title => this
+                        .text_color(gpui::white())
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("Title"),
+                    TextPreset::Label => this.child(
+                        div()
+                            .px_2()
+                            .bg(gpui::rgba(0x000000b3))
+                            .text_color(gpui::rgb(0xFFD60A))
+                            .text_xs()
+                            .child("Label"),
+                    ),
+                })
+                .on_click(on_project(&self.project, move |project, cx| project.add_text(preset, cx)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .gap_2()
+            .p_2()
+            .child(Label::new("Click to add at the playhead").muted())
+            .child(div().flex().flex_col().gap_2().children(presets))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child("Edit the words in the inspector, drag the text in the preview to place it."),
+            )
+    }
+
     fn captions_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = window.theme();
         let colors = theme.colors;
@@ -354,11 +405,13 @@ impl Render for Browser {
                     .gap_1()
                     .p_2()
                     .child(self.tab_button(Tab::Media, "Media", cx))
+                    .child(self.tab_button(Tab::Text, "Text", cx))
                     .child(self.tab_button(Tab::Captions, "Captions", cx)),
             )
             .child(Separator::horizontal())
             .map(|this| match self.tab {
                 Tab::Media => this.child(self.media_tab(window, cx)),
+                Tab::Text => this.child(self.text_tab(window)),
                 Tab::Captions => this.child(self.captions_tab(window, cx)),
             })
             .when_some(status, |this, status| {

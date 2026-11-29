@@ -126,6 +126,18 @@ pub(crate) struct Caption {
     pub end: f64,
     pub text: String,
     pub style: CaptionStyle,
+    /// Free placement as the text's center, 0..1 across and down the frame.
+    /// Captions leave it empty and sit in their top/middle/bottom slot.
+    pub anchor: Option<(f32, f32)>,
+}
+
+/// Shortest item a trim may leave, in seconds.
+pub(crate) const MIN_ITEM: f64 = 0.1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edge {
+    Start,
+    End,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,10 +215,79 @@ impl CaptionTrack {
             end,
             text,
             style,
+            anchor: None,
         });
+        self.sort();
+        id
+    }
+
+    fn sort(&mut self) {
         self.captions
             .sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
+    }
+
+    pub(crate) fn get(&self, id: CaptionId) -> Option<&Caption> {
+        self.captions.iter().find(|caption| caption.id == id)
+    }
+
+    /// Adds a free-standing text item and selects it alone.
+    pub(crate) fn add_text(
+        &mut self,
+        start: f64,
+        duration: f64,
+        text: String,
+        style: CaptionStyle,
+        anchor: (f32, f32),
+    ) -> CaptionId {
+        let id = self.push(start, start + duration, text, style);
+        if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
+            item.anchor = Some(anchor);
+        }
+        self.select(id, SelectMode::Replace);
         id
+    }
+
+    pub(crate) fn set_text(&mut self, id: CaptionId, text: String) {
+        if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
+            item.text = text;
+        }
+    }
+
+    pub(crate) fn set_anchor(&mut self, id: CaptionId, anchor: (f32, f32)) {
+        if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
+            item.anchor = Some((anchor.0.clamp(0.0, 1.0), anchor.1.clamp(0.0, 1.0)));
+        }
+    }
+
+    /// Moves every selected item by `delta` seconds, keeping their lengths
+    /// and spacing; none goes before zero.
+    pub(crate) fn move_selected(&mut self, delta: f64) {
+        let earliest = self
+            .selected_captions()
+            .map(|item| item.start)
+            .fold(f64::INFINITY, f64::min);
+        if !earliest.is_finite() {
+            return;
+        }
+        let delta = delta.max(-earliest);
+        for item in &mut self.captions {
+            if self.selected.contains(&item.id) {
+                item.start += delta;
+                item.end += delta;
+            }
+        }
+        self.sort();
+    }
+
+    /// Moves one edge of an item by `delta` seconds.
+    pub(crate) fn trim(&mut self, id: CaptionId, edge: Edge, delta: f64) {
+        if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
+            match edge {
+                Edge::Start => item.start = (item.start + delta).clamp(0.0, item.end - MIN_ITEM),
+                Edge::End => item.end = (item.end + delta).max(item.start + MIN_ITEM),
+            }
+        }
+        self.sort();
     }
 
     /// Adds a two-second caption at `start`, styled like the selection's first caption.
@@ -493,5 +574,37 @@ mod tests {
         track.delete_selected();
         assert_eq!(track.captions().len(), before - 2);
         assert_eq!(track.selection_len(), 0);
+    }
+
+    #[test]
+    fn moving_keeps_spacing_and_stops_at_zero() {
+        let mut track = CaptionTrack::demo();
+        track.select(1, SelectMode::Replace);
+        track.select(2, SelectMode::Toggle);
+        track.move_selected(1.0);
+        let starts: Vec<f64> = track.selected_captions().map(|c| c.start).collect();
+        assert_eq!(starts, [3.5, 6.0]);
+        track.move_selected(-100.0);
+        let starts: Vec<f64> = track.selected_captions().map(|c| c.start).collect();
+        assert_eq!(starts, [0.0, 2.5]);
+    }
+
+    #[test]
+    fn trimming_keeps_a_minimum_length() {
+        let mut track = CaptionTrack::demo();
+        track.trim(0, Edge::End, -10.0);
+        let item = track.get(0).unwrap();
+        assert!((item.end - item.start - MIN_ITEM).abs() < 1e-9);
+        track.trim(0, Edge::Start, -10.0);
+        assert_eq!(track.get(0).unwrap().start, 0.0);
+    }
+
+    #[test]
+    fn text_items_have_a_free_position() {
+        let mut track = CaptionTrack::default();
+        let id = track.add_text(1.0, 3.0, "Title".into(), CaptionStyle::default(), (0.5, 0.5));
+        track.set_anchor(id, (1.4, 0.2));
+        assert_eq!(track.get(id).unwrap().anchor, Some((1.0, 0.2)));
+        assert!(track.is_selected(id));
     }
 }

@@ -76,3 +76,4 @@ fn audio_decodes_from_any_time() {
     // FFmpeg's sine source plays at 1/8 of full scale.
     assert!(peak > 0.05, "the tone should be audible: {peak}");
 }
+
