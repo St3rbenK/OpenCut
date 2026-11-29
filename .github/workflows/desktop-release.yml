@@ -53,9 +53,8 @@ jobs:
           path: .cache/media
           key: ffmpeg-macos-${{ hashFiles('crates/media/setup/**') }}
 
-      - name: Build FFmpeg (both architectures)
+      - name: Get FFmpeg (pinned prebuilts, both architectures)
         run: |
-          brew install nasm
           bun run crates/media/setup/setup.ts --target macos-aarch64
           bun run crates/media/setup/setup.ts --target macos-x86_64
 
@@ -152,7 +151,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/OpenCut/FFmpeg | Out-Null
           Copy-Item target/release/opencut-desktop.exe dist/OpenCut/OpenCut.exe
           Copy-Item "$ffmpeg/bin/*.dll" dist/OpenCut/
-          Copy-Item "$ffmpeg/LICENSE*" dist/OpenCut/FFmpeg/ -ErrorAction SilentlyContinue
+          Copy-Item "$ffmpeg/COPYING.LGPLv2.1", "$ffmpeg/LICENSE.md", "$ffmpeg/BUILD.md" dist/OpenCut/FFmpeg/
           Get-ChildItem dist/OpenCut
           Compress-Archive -Path dist/OpenCut -DestinationPath "dist/OpenCut-$version-windows-x86_64.zip"
 
@@ -188,7 +187,7 @@ jobs:
             - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove,
               Cmd/Ctrl-A for all) and change font size, color, bold, italic, background and position together.
               Import and export `.srt`.
-            - Not yet: exporting the edited video.
+            - **Export video**: renders the timeline to an MP4 (H.264 + AAC) with the captions burned in.
 
             **Downloads**
             - macOS 11+ (Apple silicon + Intel): `.dmg` or `.zip`

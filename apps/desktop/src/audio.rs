@@ -72,49 +72,72 @@ impl AudioPlayer {
     }
 }
 
+/// Reads a track's sound in order, segment by segment, with silence where
+/// a clip has no audio or its file ends early.
+pub(crate) struct TrackAudio {
+    rate: u32,
+    plan: std::collections::VecDeque<AudioSegment>,
+    current: Option<(Option<media::AudioDecoder>, usize)>,
+}
+
+impl TrackAudio {
+    pub(crate) fn new(plan: Vec<AudioSegment>, rate: u32) -> Self {
+        Self {
+            rate,
+            plan: plan.into(),
+            current: None,
+        }
+    }
+
+    /// The next stretch of interleaved stereo samples, or `None` at the end.
+    pub(crate) fn next_chunk(&mut self) -> Option<Vec<f32>> {
+        loop {
+            if self.current.as_ref().is_none_or(|(_, remaining)| *remaining == 0) {
+                let segment = self.plan.pop_front()?;
+                let decoder = segment
+                    .has_audio
+                    .then(|| media::AudioDecoder::open(&segment.path, self.rate).ok())
+                    .flatten()
+                    .and_then(|mut decoder| {
+                        decoder.seek(segment.source_start).ok()?;
+                        Some(decoder)
+                    });
+                let samples = (segment.duration * self.rate as f64).round() as usize * 2;
+                self.current = Some((decoder, samples));
+                continue;
+            }
+            let (decoder, remaining) = self.current.as_mut().expect("checked above");
+            let mut chunk = match decoder.as_mut().map(|d| d.next_samples()) {
+                Some(Ok(Some(samples))) => samples,
+                _ => {
+                    *decoder = None;
+                    vec![0.0; (*remaining).min(4096)]
+                }
+            };
+            chunk.truncate(*remaining);
+            *remaining -= chunk.len();
+            if !chunk.is_empty() {
+                return Some(chunk);
+            }
+        }
+    }
+}
+
 /// Decodes the plan into the queue, staying about half a second ahead.
 fn feed(shared: Arc<Shared>, generation: u64, rate: u32, plan: Vec<AudioSegment>) {
     let ahead = rate as usize; // stereo samples in half a second
-    let current = || shared.generation.load(Ordering::SeqCst) == generation;
-    let push = |samples: &[f32]| -> bool {
+    let mut track = TrackAudio::new(plan, rate);
+    while let Some(chunk) = track.next_chunk() {
         loop {
-            if !current() {
-                return false;
+            if shared.generation.load(Ordering::SeqCst) != generation {
+                return;
             }
             if shared.queue.lock().unwrap().len() < ahead {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        shared.queue.lock().unwrap().extend(samples.iter().copied());
-        true
-    };
-
-    for segment in plan {
-        let mut remaining = (segment.duration * rate as f64) as usize * 2;
-        let mut decoder = segment
-            .has_audio
-            .then(|| media::AudioDecoder::open(&segment.path, rate).ok())
-            .flatten()
-            .and_then(|mut decoder| {
-                decoder.seek(segment.source_start).ok()?;
-                Some(decoder)
-            });
-        while remaining > 0 {
-            let chunk = match decoder.as_mut().map(|d| d.next_samples()) {
-                Some(Ok(Some(samples))) => samples,
-                // No sound here (or the file ended early): keep time with silence.
-                _ => {
-                    decoder = None;
-                    vec![0.0; remaining.min(4096)]
-                }
-            };
-            let take = chunk.len().min(remaining);
-            if !push(&chunk[..take]) {
-                return;
-            }
-            remaining -= take;
-        }
+        shared.queue.lock().unwrap().extend(chunk);
     }
 }
 

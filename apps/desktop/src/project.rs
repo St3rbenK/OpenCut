@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context, RenderImage, SharedString};
 
 use crate::audio::AudioPlayer;
 use crate::captions::{CaptionId, CaptionTrack, SelectMode};
+use crate::export::{ExportEvent, ExportJob};
 use crate::frames::to_render_image;
 use crate::video_track::{MediaId, VideoTrack};
 
@@ -23,6 +25,12 @@ pub(crate) struct Project {
     playback: u64,
     playing: bool,
     audio: AudioPlayer,
+    export: Option<ExportProgress>,
+}
+
+pub(crate) struct ExportProgress {
+    pub fraction: f32,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Project {
@@ -36,6 +44,7 @@ impl Project {
             playback: 0,
             playing: false,
             audio: AudioPlayer::new(),
+            export: None,
         }
     }
 
@@ -210,6 +219,98 @@ impl Project {
                     project.thumbnails.insert(id, to_render_image(frame));
                     cx.notify();
                 });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn export_progress(&self) -> Option<f32> {
+        self.export.as_ref().map(|export| export.fraction)
+    }
+
+    pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(export) = &self.export {
+            export.cancel.store(true, Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    /// Asks where to save, then renders the timeline to an MP4 in the background.
+    pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
+        if self.export.is_some() {
+            return;
+        }
+        if self.duration() <= 0.0 {
+            self.status = Some("Nothing to export: the timeline is empty".into());
+            cx.notify();
+            return;
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let directory = ["Movies", "Videos"]
+            .iter()
+            .map(|name| home.join(name))
+            .find(|dir| dir.is_dir())
+            .unwrap_or(home);
+        let chosen = cx.prompt_for_new_path(&directory, Some("OpenCut export.mp4"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = chosen.await else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("mp4");
+            }
+            let _ = this.update(cx, |project, cx| project.start_export(path, cx));
+        })
+        .detach();
+    }
+
+    fn start_export(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.playing {
+            self.pause(cx);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = ExportJob {
+            video: self.video.clone(),
+            captions: self.captions.clone(),
+            duration: self.duration(),
+        };
+        let events = crate::export::spawn(job, path.clone(), cancel.clone());
+        self.export = Some(ExportProgress {
+            fraction: 0.0,
+            cancel,
+        });
+        self.status = Some("Exporting…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                let finished = !matches!(event, ExportEvent::Progress(_));
+                let _ = this.update(cx, |project, cx| {
+                    match event {
+                        ExportEvent::Progress(fraction) => {
+                            if let Some(export) = &mut project.export {
+                                export.fraction = fraction;
+                            }
+                        }
+                        ExportEvent::Done { encoder } => {
+                            project.export = None;
+                            project.status = Some(
+                                format!("Exported {} ({encoder})", path.display()).into(),
+                            );
+                        }
+                        ExportEvent::Failed(error) => {
+                            project.export = None;
+                            project.status = Some(error.into());
+                        }
+                    }
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
             }
         })
         .detach();

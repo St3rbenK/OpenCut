@@ -27,6 +27,7 @@ pub struct VideoDecoder {
     time_base: f64,
     start: f64,
     max_size: (u32, u32),
+    upscale: bool,
     scaler: Option<(scaling::Context, u32, u32)>,
     /// Latest decoded frame at or before the last request.
     current: Option<(f64, ffmpeg::frame::Video)>,
@@ -63,11 +64,18 @@ impl VideoDecoder {
             time_base,
             start,
             max_size: (max_width.max(2), max_height.max(2)),
+            upscale: false,
             scaler: None,
             current: None,
             pending: None,
             at_end: false,
         })
+    }
+
+    /// Also scales frames up to fill the size, not only down.
+    pub fn with_upscale(mut self) -> Self {
+        self.upscale = true;
+        self
     }
 
     /// The frame on screen at `time` seconds into the file.
@@ -136,8 +144,8 @@ impl VideoDecoder {
         let (source_width, source_height) = (frame.width(), frame.height());
         let (max_width, max_height) = self.max_size;
         let scale = (max_width as f64 / source_width as f64)
-            .min(max_height as f64 / source_height as f64)
-            .min(1.0);
+            .min(max_height as f64 / source_height as f64);
+        let scale = if self.upscale { scale } else { scale.min(1.0) };
         let width = ((source_width as f64 * scale) as u32).max(2) & !1;
         let height = ((source_height as f64 * scale) as u32).max(2) & !1;
 

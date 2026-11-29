@@ -10,7 +10,7 @@ Built with [GPUI](https://www.gpui.rs).
 - **Media → Import media** adds videos or audio to the library and the end of the video track (files passed on the command line open too).
 - **Space** plays with sound; click or drag on the timeline to scrub; ←/→ move one second.
 - **S** (or Cmd/Ctrl-B) splits the clip under the playhead; **Backspace** deletes the selected clip and later clips close the gap.
-- Exporting the edited video is not there yet.
+- **Export video** renders the timeline to an MP4 with the captions burned in: H.264 from the system encoder (VideoToolbox on macOS, Media Foundation on Windows), falling back to MPEG-4 where there is none, and AAC sound. Size and frame rate follow the first clip, up to 1080p.
 
 ## Captions
 

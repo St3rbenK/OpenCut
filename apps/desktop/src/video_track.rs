@@ -47,7 +47,7 @@ impl PlacedClip<'_> {
 /// Shortest clip a split may leave behind, in seconds.
 const MIN_CLIP: f64 = 0.05;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VideoTrack {
     media: Vec<MediaAsset>,
     clips: Vec<Clip>,

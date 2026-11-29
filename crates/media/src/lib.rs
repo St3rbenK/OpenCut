@@ -2,7 +2,8 @@
 //!
 //! [`probe`] reads what a file holds, [`VideoDecoder`] gives the frame
 //! shown at any time (decoding forward while playing, seeking otherwise),
-//! and [`AudioDecoder`] gives interleaved stereo `f32` samples from any time.
+//! [`AudioDecoder`] gives interleaved stereo `f32` samples from any time,
+//! and [`Encoder`] writes an MP4 back out.
 
 use std::path::Path;
 use std::sync::Once;
@@ -10,9 +11,11 @@ use std::sync::Once;
 use ffmpeg_next as ffmpeg;
 
 mod audio;
+mod encode;
 mod video;
 
 pub use audio::AudioDecoder;
+pub use encode::{EncodeSettings, Encoder};
 pub use video::{VideoDecoder, VideoFrame};
 
 pub type Error = ffmpeg::Error;

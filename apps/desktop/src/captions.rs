@@ -150,7 +150,7 @@ impl SelectMode {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct CaptionTrack {
     /// Kept sorted by start time.
     captions: Vec<Caption>,

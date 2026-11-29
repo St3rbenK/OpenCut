@@ -177,6 +177,7 @@ impl Render for Timeline {
         };
         let area = self.area.clone();
         let playing = project.is_playing();
+        let exporting = project.export_progress();
 
         div()
             .flex()
@@ -189,6 +190,7 @@ impl Render for Timeline {
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .gap_1()
                     .child(
                         Button::new("timeline-play", if playing { "Pause" } else { "Play" })
@@ -213,7 +215,48 @@ impl Render for Timeline {
                             .on_click(on_project(&self.project, |project, cx| {
                                 project.delete_selected(cx)
                             })),
-                    ),
+                    )
+                    .child(div().flex_1())
+                    .map(|this| match exporting {
+                        Some(fraction) => this
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(format!("Exporting {:.0}%", fraction * 100.0))
+                                    .child(
+                                        div()
+                                            .w(px(120.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(colors.muted)
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .rounded_full()
+                                                    .bg(colors.primary)
+                                                    .w(relative(fraction.clamp(0.0, 1.0))),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new("cancel-export", "Cancel")
+                                    .size(ButtonSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(on_project(&self.project, |project, cx| {
+                                        project.cancel_export(cx)
+                                    })),
+                            ),
+                        None => this.child(
+                            Button::new("export", "Export video")
+                                .size(ButtonSize::Small)
+                                .on_click(on_project(&self.project, |project, cx| {
+                                    project.export(cx)
+                                })),
+                        ),
+                    }),
             )
             .child(
                 div()
