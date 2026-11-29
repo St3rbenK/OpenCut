@@ -15,7 +15,8 @@ use crate::export::{ExportEvent, ExportJob};
 use crate::history::{EditState, History};
 use crate::frames::to_render_image;
 use crate::video_track::{
-    ClipId, DEFAULT_TRANSITION, LaneId, LaneKind, MediaId, Transition, TransitionKind, VideoTrack,
+    CaptionSource, ClipId, DEFAULT_TRANSITION, LaneId, LaneKind, MediaId, Transition, TransitionKind,
+    VideoTrack,
 };
 
 /// Where imported videos go.
@@ -102,6 +103,8 @@ pub(crate) struct Project {
     model_download: Option<(Quality, ExportProgress)>,
     /// The language automatic captions listen for.
     pub caption_language: Language,
+    /// What automatic captions listen to.
+    pub caption_source: CaptionSource,
     history: History,
 }
 
@@ -127,6 +130,7 @@ impl Project {
             autocaption: None,
             model_download: None,
             caption_language: Language::from_system(),
+            caption_source: CaptionSource::All,
             history: History::default(),
         }
     }
@@ -675,6 +679,54 @@ impl Project {
         .detach();
     }
 
+    /// The chosen source, or `All` if its track or clip is gone.
+    pub(crate) fn effective_caption_source(&self) -> CaptionSource {
+        let exists = match self.caption_source {
+            CaptionSource::All | CaptionSource::Main => true,
+            CaptionSource::Lane(lane) => self.video.lanes().iter().any(|l| l.id == lane),
+            CaptionSource::Clip(clip) => {
+                self.video.lane_clip(clip).is_some()
+                    || self.video.placed().any(|placed| placed.clip.id == clip)
+            }
+        };
+        if exists { self.caption_source } else { CaptionSource::All }
+    }
+
+    /// A short name for a caption source, for the picker.
+    pub(crate) fn caption_source_label(&self, source: CaptionSource) -> String {
+        match source {
+            CaptionSource::All => "All tracks".into(),
+            CaptionSource::Main => "Main track".into(),
+            CaptionSource::Lane(lane) => {
+                let lanes = self.video.lanes();
+                let Some(found) = lanes.iter().find(|l| l.id == lane) else {
+                    return "Track".into();
+                };
+                let number = lanes
+                    .iter()
+                    .filter(|l| l.kind == found.kind)
+                    .position(|l| l.id == lane)
+                    .unwrap_or(0)
+                    + 1;
+                match found.kind {
+                    LaneKind::Video => format!("Overlay {number}"),
+                    LaneKind::Audio => format!("Audio {number}"),
+                }
+            }
+            CaptionSource::Clip(clip) => {
+                let media = self
+                    .video
+                    .lane_clip(clip)
+                    .map(|(_, c)| c.media)
+                    .or_else(|| self.video.placed().find(|p| p.clip.id == clip).map(|p| p.clip.media));
+                let name = media
+                    .and_then(|media| self.video.asset(media))
+                    .map_or("clip".to_string(), |asset| asset.name.clone());
+                format!("Clip: {name}")
+            }
+        }
+    }
+
     /// Progress of automatic captions: what it is doing and how far along.
     pub(crate) fn autocaption_progress(&self) -> Option<f32> {
         self.autocaption.as_ref().map(|job| job.fraction)
@@ -693,10 +745,16 @@ impl Project {
         if self.autocaption.is_some() {
             return;
         }
+        let source = self.effective_caption_source();
+        let Some(plan) = self.video.transcription_plan(source) else {
+            self.status = Some("Nothing to listen to there: no sound".into());
+            return cx.notify();
+        };
+        let (offset, end) = (plan.start, plan.end);
         let cancel = Arc::new(AtomicBool::new(false));
         let events = autocaption::spawn(
-            self.video.audio_plan(0.0),
-            self.video.duration(),
+            plan.sources,
+            end - offset,
             quality,
             self.caption_language,
             cancel.clone(),
@@ -732,10 +790,21 @@ impl Project {
                         autocaption::Event::Done(cues) => {
                             project.autocaption = None;
                             let count = cues.len();
+                            // Back to timeline time, kept inside what was heard.
+                            let cues: Vec<_> = cues
+                                .into_iter()
+                                .map(|(a, b, text)| (a + offset, (b + offset).min(end), text))
+                                .filter(|(a, b, _)| a < b)
+                                .collect();
                             if count == 0 {
                                 project.status = Some("No speech found".into());
                             } else {
-                                project.replace_captions(cues, cx);
+                                project.checkpoint();
+                                if source == CaptionSource::All {
+                                    project.captions.replace_all(cues);
+                                } else {
+                                    project.captions.replace_range(offset, end, cues);
+                                }
                                 project.status = Some(
                                     format!("Generated {count} captions (Cmd/Ctrl+Z to undo)").into(),
                                 );

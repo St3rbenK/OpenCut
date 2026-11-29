@@ -308,6 +308,18 @@ impl CaptionTrack {
         id
     }
 
+    /// Replaces the captions that overlap `start..end` with `cues`, keeping
+    /// the rest: transcribing one clip doesn't wipe the others' captions.
+    pub(crate) fn replace_range(&mut self, start: f64, end: f64, cues: Vec<(f64, f64, String)>) {
+        self.captions
+            .retain(|caption| caption.end <= start || caption.start >= end);
+        self.selected.clear();
+        self.anchor = None;
+        for (cue_start, cue_end, text) in cues {
+            self.push(cue_start, cue_end, text, CaptionStyle::default());
+        }
+    }
+
     pub(crate) fn replace_all(&mut self, cues: Vec<(f64, f64, String)>) {
         self.captions.clear();
         self.selected.clear();
@@ -611,5 +623,15 @@ mod tests {
         track.set_anchor(id, (1.4, 0.2));
         assert_eq!(track.get(id).unwrap().anchor, Some((1.0, 0.2)));
         assert!(track.is_selected(id));
+    }
+
+    #[test]
+    fn replacing_a_range_keeps_the_rest() {
+        let mut track = CaptionTrack::demo(); // 0, 2.5, 5, 7.5, ...
+        track.replace_range(2.4, 5.1, vec![(3.0, 4.0, "new".into())]);
+        let texts: Vec<_> = track.captions().iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts[0], "Welcome to OpenCut.");
+        assert_eq!(texts[1], "new");
+        assert_eq!(texts.len(), 7 - 2 + 1);
     }
 }

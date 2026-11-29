@@ -23,6 +23,8 @@ pub(crate) struct Browser {
     tab: Tab,
     /// The speech language list is open.
     choosing_language: bool,
+    /// The "listen to" list is open.
+    choosing_source: bool,
 }
 
 impl Browser {
@@ -32,6 +34,7 @@ impl Browser {
             project,
             tab: Tab::Media,
             choosing_language: false,
+            choosing_source: false,
         }
     }
 
@@ -115,9 +118,16 @@ impl Browser {
     /// starts transcribing.
     fn auto_captions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.project.read(cx);
-        if !project.video.audio_plan(0.0).iter().any(|segment| segment.has_audio) {
+        let source = project.effective_caption_source();
+        let source_name = project.caption_source_label(source);
+        if project.video.transcription_plan(source).is_none() {
+            let message = if project.video.media().is_empty() {
+                "Import a video or audio with speech first".to_string()
+            } else {
+                format!("{source_name} has no sound to listen to")
+            };
             self.project.update(cx, |project, cx| {
-                project.status = Some("Import a video or audio with speech first".into());
+                project.status = Some(message.into());
                 cx.notify();
             });
             return;
@@ -130,15 +140,20 @@ impl Browser {
             }
         };
         let labels = Quality::ALL.map(|quality| label(quality, quality.label()));
-        let replacing = if project.captions.captions().is_empty() {
-            ""
-        } else {
-            " The current captions are replaced; Cmd/Ctrl+Z brings them back."
+        let replacing = match (project.captions.captions().is_empty(), source) {
+            (true, _) => "",
+            (false, crate::video_track::CaptionSource::All) => {
+                " The current captions are replaced; Cmd/Ctrl+Z brings them back."
+            }
+            (false, _) => {
+                " Captions in that stretch of the timeline are replaced, the others kept; \
+                 Cmd/Ctrl+Z brings them back."
+            }
         };
         let detail = format!(
-            "OpenCut listens to the timeline's sound and writes captions with their timing, \
-             in the language spoken. It runs on this computer; the speech model is downloaded \
-             once, the first time.{replacing}"
+            "OpenCut listens to {source_name} and writes captions with their timing, in the \
+             language spoken. It runs on this computer; the speech model is downloaded once, \
+             the first time.{replacing}"
         );
         let answer = window.prompt(
             gpui::PromptLevel::Info,
@@ -252,10 +267,72 @@ impl Browser {
                 .child(state)
         });
 
+        // What to listen to: all tracks as heard, one track, or the
+        // selected clip (Kdenlive's scopes, CapCut-style controls).
+        use crate::video_track::{CaptionSource, LaneKind};
+        let current = project.effective_caption_source();
+        let mut sources = vec![CaptionSource::All, CaptionSource::Main];
+        sources.extend(project.video.lanes().iter().filter_map(|lane| {
+            let heard = lane.clips.iter().any(|clip| {
+                project.video.asset(clip.media).is_some_and(|asset| asset.info.has_audio)
+            });
+            (heard || lane.kind == LaneKind::Audio).then_some(CaptionSource::Lane(lane.id))
+        }));
+        if let Some(clip) = project.video.selected() {
+            sources.push(CaptionSource::Clip(clip));
+        }
+        let source_labels: Vec<(CaptionSource, String)> = sources
+            .into_iter()
+            .map(|source| (source, project.caption_source_label(source)))
+            .collect();
+        let source_picker = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(Label::new("Listen to").muted())
+            .child(
+                Button::new("caption-source", format!("{} ▾", project.caption_source_label(current)))
+                    .size(ButtonSize::XSmall)
+                    .variant(ButtonVariant::Outline)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choosing_source = !this.choosing_source;
+                        this.choosing_language = false;
+                        cx.notify();
+                    })),
+            );
+        let source_list = self.choosing_source.then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .p_1()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(colors.border)
+                .children(source_labels.into_iter().enumerate().map(|(index, (source, label))| {
+                    Button::new(("source", index), label)
+                        .size(ButtonSize::XSmall)
+                        .variant(if source == current {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choosing_source = false;
+                            this.project.update(cx, |project, cx| {
+                                project.caption_source = source;
+                                cx.notify();
+                            });
+                        }))
+                }))
+        });
+
         div()
             .flex()
             .flex_col()
             .gap_1()
+            .child(source_picker)
+            .when_some(source_list, |this, list| this.child(list))
             .child(picker)
             .when_some(list, |this, list| this.child(list))
             .child(Label::new("Speech models (each knows every language)").muted())

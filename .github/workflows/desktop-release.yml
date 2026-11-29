@@ -202,8 +202,9 @@ jobs:
             - Text: add titles and labels, type them in the inspector, drag them in the preview.
             - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove)
               and change font size, color, bold, italic, background and position together. Import and export `.srt`.
-            - **Auto captions**: the timeline's speech becomes timed captions in 30 languages (or detected
-              automatically). Runs on your computer; download a speech model (82, 264 or 539 MB) once.
+            - **Auto captions**: speech becomes timed captions in 30 languages (or detected automatically).
+              Listen to all tracks, one track (e.g. only the narration) or the selected clip; only captions in
+              that stretch are replaced. Runs on your computer; download a speech model (82, 264 or 539 MB) once.
             - **Undo / redo**: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z (or Ctrl+Y).
             - **Export video**: an MP4 (H.264 + AAC) with transitions, text and captions burned in.
 

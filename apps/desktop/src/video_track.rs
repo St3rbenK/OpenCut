@@ -84,6 +84,25 @@ pub(crate) struct Overlay {
 
 pub(crate) const MAX_VOLUME: f32 = 2.0;
 
+/// What automatic captions listen to, like Kdenlive's speech-to-text
+/// scope: everything as you hear it, one track, or one clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptionSource {
+    All,
+    Main,
+    Lane(LaneId),
+    Clip(ClipId),
+}
+
+/// Sound to transcribe: sources timed from `start`, covering `start..end`
+/// of the timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TranscriptionPlan {
+    pub sources: Vec<AudioSource>,
+    pub start: f64,
+    pub end: f64,
+}
+
 /// A clip placed on the timeline.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlacedClip<'a> {
@@ -635,6 +654,63 @@ impl VideoTrack {
             .collect()
     }
 
+    /// The sound of `source` for transcription. A chosen track or clip is
+    /// heard at full volume even if muted, since it was picked on purpose;
+    /// `All` is the mix as it plays. `None` when it has no sound.
+    pub(crate) fn transcription_plan(&self, source: CaptionSource) -> Option<TranscriptionPlan> {
+        // (media, timeline start, media start, duration)
+        let pieces: Vec<(MediaId, f64, f64, f64)> = match source {
+            CaptionSource::All => {
+                let end = self.duration();
+                let sources = self.audio_plan(0.0);
+                return sources
+                    .iter()
+                    .any(|source| source.has_audio)
+                    .then_some(TranscriptionPlan { sources, start: 0.0, end });
+            }
+            CaptionSource::Main => self
+                .placed()
+                .map(|p| (p.clip.media, p.start, p.clip.source_start, p.clip.duration))
+                .collect(),
+            CaptionSource::Lane(lane) => self
+                .lanes
+                .iter()
+                .find(|l| l.id == lane)?
+                .clips
+                .iter()
+                .map(|c| (c.media, c.start, c.source_start, c.duration))
+                .collect(),
+            CaptionSource::Clip(id) => {
+                if let Some((_, clip)) = self.lane_clip(id) {
+                    vec![(clip.media, clip.start, clip.source_start, clip.duration)]
+                } else {
+                    let placed = self.placed().find(|p| p.clip.id == id)?;
+                    vec![(placed.clip.media, placed.start, placed.clip.source_start, placed.clip.duration)]
+                }
+            }
+        };
+        let start = pieces.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let end = pieces.iter().map(|p| p.1 + p.3).fold(0.0, f64::max);
+        let sources: Vec<AudioSource> = pieces
+            .into_iter()
+            .filter_map(|(media, at, source_start, duration)| {
+                let asset = self.asset(media)?;
+                Some(AudioSource {
+                    path: asset.path.clone(),
+                    has_audio: asset.info.has_audio,
+                    start: at - start,
+                    source_start,
+                    duration,
+                    volume: 1.0,
+                })
+            })
+            .collect();
+        sources
+            .iter()
+            .any(|source| source.has_audio)
+            .then_some(TranscriptionPlan { sources, start, end })
+    }
+
     /// Every sound to mix from timeline `time` on: the main track, then
     /// the lanes. Starts are measured from `time`.
     pub(crate) fn audio_plan(&self, time: f64) -> Vec<AudioSource> {
@@ -906,5 +982,35 @@ mod tests {
         assert_eq!(overlays.len(), 1);
         assert_eq!((overlays[0].scale, overlays[0].position), (0.4, (0.8, 0.2)));
         assert_eq!(overlays[0].source.time, 1.0);
+    }
+
+    #[test]
+    fn transcription_can_listen_to_one_track_or_clip() {
+        let (mut track, a, b) = track();
+        let music = track.add_to_lane(LaneKind::Audio, b, 3.0).unwrap();
+        let lane = track.lanes()[0].id;
+        track.set_volume(music, 0.2);
+        track.toggle_lane_mute(lane);
+
+        // All: what you hear, so the muted lane is left out.
+        let all = track.transcription_plan(CaptionSource::All).unwrap();
+        assert_eq!((all.start, all.end, all.sources.len()), (0.0, 14.0, 2));
+
+        // One lane: heard at full volume despite the mute, timed from its start.
+        let plan = track.transcription_plan(CaptionSource::Lane(lane)).unwrap();
+        assert_eq!((plan.start, plan.end), (3.0, 7.0));
+        assert_eq!(plan.sources.len(), 1);
+        assert_eq!((plan.sources[0].start, plan.sources[0].volume), (0.0, 1.0));
+
+        // One main-track clip.
+        let second = track.clip_at(12.0).unwrap().clip.id;
+        let plan = track.transcription_plan(CaptionSource::Clip(second)).unwrap();
+        assert_eq!((plan.start, plan.end), (10.0, 14.0));
+        assert_eq!(plan.sources[0].source_start, 0.0);
+
+        let main = track.transcription_plan(CaptionSource::Main).unwrap();
+        assert_eq!((main.start, main.end, main.sources.len()), (0.0, 14.0, 2));
+        assert!(track.transcription_plan(CaptionSource::Lane(9999)).is_none());
+        let _ = a;
     }
 }

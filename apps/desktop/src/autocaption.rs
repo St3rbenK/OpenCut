@@ -433,4 +433,47 @@ mod tests {
         assert!(cues.windows(2).all(|pair| pair[0].0 <= pair[1].0), "in time order");
         assert!(cues.iter().all(|(start, end, _)| start < end && *end <= duration + 1.0));
     }
+
+    /// Only the chosen track is heard, and the captions land where it sits
+    /// on the timeline. Same fixture variable as above.
+    #[test]
+    #[ignore]
+    fn transcribes_one_track_in_timeline_time() {
+        use crate::video_track::{CaptionSource, LaneKind, VideoTrack};
+        let Some(speech) = std::env::var_os("OPENCUT_SPEECH_FIXTURE").map(PathBuf::from) else {
+            panic!("set OPENCUT_SPEECH_FIXTURE to a video or audio file with speech");
+        };
+        let tone = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/media/tests/fixtures/rgb-3s.mp4");
+        let mut video = VideoTrack::default();
+        let main = video.add_media(tone.clone(), media::probe(&tone).unwrap());
+        video.append(main);
+        let voice = video.add_media(speech.clone(), media::probe(&speech).unwrap());
+        video.add_to_lane(LaneKind::Audio, voice, 3.0).unwrap();
+        let lane = video.lanes()[0].id;
+
+        let plan = video.transcription_plan(CaptionSource::Lane(lane)).unwrap();
+        assert_eq!(plan.start, 3.0);
+        let events = spawn(
+            plan.sources,
+            plan.end - plan.start,
+            Quality::Fast,
+            Language::ALL[1],
+            Arc::new(AtomicBool::new(false)),
+        );
+        let cues = loop {
+            match events.recv().unwrap() {
+                Event::Done(cues) => break cues,
+                Event::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+        };
+        let cues: Vec<_> = cues.into_iter().map(|(a, b, t)| (a + plan.start, b + plan.start, t)).collect();
+        for (start, end, text) in &cues {
+            eprintln!("{start:6.2} → {end:6.2}  {text}");
+        }
+        assert!(cues[0].0 >= 3.0, "captions start where the track does");
+        let all = cues.iter().map(|c| c.2.to_lowercase()).collect::<Vec<_>>().join(" ");
+        assert!(all.contains("legenda") || all.contains("teste"), "{all}");
+    }
 }
