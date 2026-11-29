@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext, Context, RenderImage, SharedString};
 
 use crate::audio::AudioPlayer;
+use crate::autocaption::{self, Language, Quality};
 use crate::captions::{CaptionId, CaptionStyle, CaptionTrack, Edge, SelectMode};
 use crate::export::{ExportEvent, ExportJob};
+use crate::history::{EditState, History};
 use crate::frames::to_render_image;
 use crate::video_track::{ClipId, MediaId, Transition, TransitionKind, VideoTrack, DEFAULT_TRANSITION};
 
@@ -86,6 +88,10 @@ pub(crate) struct Project {
     playing: bool,
     audio: AudioPlayer,
     export: Option<ExportProgress>,
+    autocaption: Option<ExportProgress>,
+    /// The language automatic captions listen for.
+    pub caption_language: Language,
+    history: History,
 }
 
 pub(crate) struct ExportProgress {
@@ -107,6 +113,9 @@ impl Project {
             playing: false,
             audio: AudioPlayer::new(),
             export: None,
+            autocaption: None,
+            caption_language: Language::from_system(),
+            history: History::default(),
         }
     }
 
@@ -201,6 +210,66 @@ impl Project {
         }
     }
 
+    fn snapshot(&self) -> EditState {
+        EditState {
+            captions: self.captions.clone(),
+            texts: self.texts.clone(),
+            video: self.video.clone(),
+        }
+    }
+
+    /// Call before changing the edit, so the change can be undone.
+    pub(crate) fn checkpoint(&mut self) {
+        let before = self.snapshot();
+        self.history.record(before);
+    }
+
+    /// Like `checkpoint`, but quick repeats with the same key (typing in a
+    /// field) undo together.
+    pub(crate) fn checkpoint_coalesced(&mut self, key: String) {
+        let before = self.snapshot();
+        self.history.record_coalesced(key, before);
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub(crate) fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        let current = self.snapshot();
+        if let Some(state) = self.history.undo(current) {
+            self.restore(state, cx);
+        }
+    }
+
+    pub(crate) fn redo(&mut self, cx: &mut Context<Self>) {
+        let current = self.snapshot();
+        if let Some(state) = self.history.redo(current) {
+            self.restore(state, cx);
+        }
+    }
+
+    fn restore(&mut self, state: EditState, cx: &mut Context<Self>) {
+        self.captions = state.captions;
+        self.texts = state.texts;
+        self.video = state.video;
+        if self
+            .selected_transition
+            .is_some_and(|clip| self.video.transition_after(clip).is_none())
+        {
+            self.selected_transition = None;
+        }
+        self.playhead = self.playhead.min(self.duration());
+        if self.playing {
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.captions.clear_selection();
         self.texts.clear_selection();
@@ -252,6 +321,7 @@ impl Project {
     pub(crate) fn select_transition(&mut self, clip: ClipId, cx: &mut Context<Self>) {
         self.clear_selection(cx);
         if self.video.transition_after(clip).is_none() {
+            self.checkpoint();
             self.video.set_transition(
                 clip,
                 Some(Transition {
@@ -266,6 +336,7 @@ impl Project {
 
     pub(crate) fn set_transition(&mut self, transition: Option<Transition>, cx: &mut Context<Self>) {
         if let Some(clip) = self.selected_transition {
+            self.checkpoint();
             self.video.set_transition(clip, transition);
             if transition.is_none() {
                 self.selected_transition = None;
@@ -274,8 +345,33 @@ impl Project {
         cx.notify();
     }
 
+    /// Replaces every caption (an imported .srt, or generated captions).
+    pub(crate) fn replace_captions(&mut self, cues: Vec<(f64, f64, String)>, cx: &mut Context<Self>) {
+        self.checkpoint();
+        self.captions.replace_all(cues);
+        cx.notify();
+    }
+
+    pub(crate) fn add_caption(&mut self, cx: &mut Context<Self>) {
+        self.checkpoint();
+        let start = self.playhead;
+        let id = self.captions.add_caption(start);
+        self.select_item(TextTrack::Captions, id, SelectMode::Replace, cx);
+    }
+
+    /// Typing in the inspector: one undo step per burst of typing.
+    pub(crate) fn set_item_text(&mut self, track: TextTrack, id: CaptionId, text: String, cx: &mut Context<Self>) {
+        if self.track(track).get(id).is_some_and(|item| item.text == text) {
+            return;
+        }
+        self.checkpoint_coalesced(format!("text-{track:?}-{id}"));
+        self.track_mut(track).set_text(id, text);
+        cx.notify();
+    }
+
     pub(crate) fn add_text(&mut self, preset: TextPreset, cx: &mut Context<Self>) {
         let (style, text, anchor) = preset.style();
+        self.checkpoint();
         self.clear_selection(cx);
         let start = self.playhead;
         self.texts.add_text(start, 3.0, text.to_string(), style, anchor);
@@ -284,6 +380,7 @@ impl Project {
 
     /// Applies a style change to the selected captions or text items.
     pub(crate) fn apply_style(&mut self, change: crate::captions::StyleChange, cx: &mut Context<Self>) {
+        self.checkpoint();
         self.captions.apply_style(change);
         self.texts.apply_style(change);
         cx.notify();
@@ -306,6 +403,7 @@ impl Project {
     }
 
     pub(crate) fn move_clip(&mut self, clip: ClipId, index: usize, cx: &mut Context<Self>) {
+        self.checkpoint();
         self.video.move_clip(clip, index);
         if self.playing {
             self.play(cx);
@@ -314,6 +412,7 @@ impl Project {
     }
 
     pub(crate) fn split_at_playhead(&mut self, cx: &mut Context<Self>) {
+        self.checkpoint();
         if self.video.split_at(self.playhead).is_some() {
             self.captions.clear_selection();
         }
@@ -321,6 +420,7 @@ impl Project {
     }
 
     pub(crate) fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        self.checkpoint();
         let deleted_clip = self.video.delete_selected();
         self.captions.delete_selected();
         self.texts.delete_selected();
@@ -337,6 +437,7 @@ impl Project {
     }
 
     pub(crate) fn add_to_timeline(&mut self, media: MediaId, cx: &mut Context<Self>) {
+        self.checkpoint();
         self.video.append(media);
         cx.notify();
     }
@@ -358,6 +459,7 @@ impl Project {
         cx.spawn(async move |this, cx| {
             let results = probing.await;
             let _ = this.update(cx, |project, cx| {
+                project.checkpoint();
                 let mut imported = 0;
                 let mut failed = Vec::new();
                 for (path, info) in results {
@@ -486,6 +588,92 @@ impl Project {
                         ExportEvent::Failed(error) => {
                             project.export = None;
                             project.status = Some(error.into());
+                        }
+                    }
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Progress of automatic captions: what it is doing and how far along.
+    pub(crate) fn autocaption_progress(&self) -> Option<f32> {
+        self.autocaption.as_ref().map(|job| job.fraction)
+    }
+
+    pub(crate) fn cancel_autocaption(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.autocaption {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    /// Transcribes the timeline's sound in the background and replaces the
+    /// captions with the result (one undo step brings the old ones back).
+    pub(crate) fn auto_captions(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        if self.autocaption.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let events = autocaption::spawn(
+            self.video.audio_plan(0.0),
+            self.video.duration(),
+            quality,
+            self.caption_language,
+            cancel.clone(),
+        );
+        self.autocaption = Some(ExportProgress {
+            fraction: 0.0,
+            cancel,
+        });
+        self.status = Some("Preparing automatic captions…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv_async().await {
+                let finished = matches!(event, autocaption::Event::Done(_) | autocaption::Event::Failed(_));
+                let _ = this.update(cx, |project, cx| {
+                    let fraction = match &event {
+                        autocaption::Event::Downloading(f) => {
+                            project.status =
+                                Some(format!("Downloading the speech model… {:.0}%", f * 100.0).into());
+                            Some(*f)
+                        }
+                        autocaption::Event::Reading => {
+                            project.status = Some("Reading the sound…".into());
+                            Some(0.0)
+                        }
+                        autocaption::Event::Transcribing(f) => {
+                            project.status = Some(format!("Listening… {:.0}%", f * 100.0).into());
+                            Some(*f)
+                        }
+                        _ => None,
+                    };
+                    match event {
+                        autocaption::Event::Done(cues) => {
+                            project.autocaption = None;
+                            let count = cues.len();
+                            if count == 0 {
+                                project.status = Some("No speech found".into());
+                            } else {
+                                project.replace_captions(cues, cx);
+                                project.status = Some(
+                                    format!("Generated {count} captions (Cmd/Ctrl+Z to undo)").into(),
+                                );
+                            }
+                        }
+                        autocaption::Event::Failed(error) => {
+                            project.autocaption = None;
+                            project.status = Some(error.into());
+                        }
+                        _ => {
+                            if let (Some(job), Some(fraction)) = (&mut project.autocaption, fraction) {
+                                job.fraction = fraction;
+                            }
                         }
                     }
                     cx.notify();

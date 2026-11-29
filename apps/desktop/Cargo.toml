@@ -17,6 +17,10 @@ cpal = "0.16"
 flume = "0.11"
 image = { version = "0.25", default-features = false }
 unicode-segmentation = "1.13"
+whisper-rs = "0.16"
+ureq = "3"
+sha2 = "0.10"
+sys-locale = "0.3"
 
 [features]
 # Compile Metal shaders when the app starts instead of at build time, for

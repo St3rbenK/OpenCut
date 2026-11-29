@@ -2,6 +2,7 @@ use gpui::{
     Context, Entity, ObjectFit, PathPromptOptions, Window, div, img, prelude::*, px,
 };
 
+use crate::autocaption::Quality;
 use crate::captions::{format_timestamp, srt};
 use crate::components::{Button, ButtonSize, ButtonVariant, Label, Separator};
 use crate::panels::{format_duration, on_project, select_caption_on_click};
@@ -67,7 +68,7 @@ impl Browser {
                     Ok(contents) => {
                         let cues = srt::parse(&contents);
                         let count = cues.len();
-                        project.captions.replace_all(cues);
+                        project.replace_captions(cues, cx);
                         format!("Imported {count} captions").into()
                     }
                     Err(error) => format!("Could not read file: {error}").into(),
@@ -98,6 +99,55 @@ impl Browser {
                 project.status = Some(status.into());
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Asks which speech model to use (and whether to download it), then
+    /// starts transcribing.
+    fn auto_captions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        if !project.video.audio_plan(0.0).iter().any(|segment| segment.has_audio) {
+            self.project.update(cx, |project, cx| {
+                project.status = Some("Import a video or audio with speech first".into());
+                cx.notify();
+            });
+            return;
+        }
+        let label = |quality: Quality, name: &str| {
+            if quality.is_downloaded() {
+                format!("{name}")
+            } else {
+                format!("{name} ({} MB download)", quality.megabytes())
+            }
+        };
+        let better = label(Quality::Better, "Better");
+        let fast = label(Quality::Fast, "Faster");
+        let replacing = if project.captions.captions().is_empty() {
+            ""
+        } else {
+            " The current captions are replaced; Cmd/Ctrl+Z brings them back."
+        };
+        let detail = format!(
+            "OpenCut listens to the timeline's sound and writes captions with their timing, \
+             in the language spoken. It runs on this computer; the speech model is downloaded \
+             once, the first time.{replacing}"
+        );
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            "Generate captions automatically?",
+            Some(&detail),
+            &[better.as_str(), fast.as_str(), "Cancel"],
+            cx,
+        );
+        let project = self.project.clone();
+        cx.spawn(async move |_, cx| {
+            let quality = match answer.await {
+                Ok(0) => Quality::Better,
+                Ok(1) => Quality::Fast,
+                _ => return,
+            };
+            let _ = project.update(cx, |project, cx| project.auto_captions(quality, cx));
         })
         .detach();
     }
@@ -320,6 +370,61 @@ impl Browser {
                     .flex_col()
                     .gap_2()
                     .p_2()
+                    .child(match project.autocaption_progress() {
+                        Some(fraction) => div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(colors.muted)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(colors.primary)
+                                            .w(gpui::relative(fraction.clamp(0.0, 1.0))),
+                                    ),
+                            )
+                            .child(
+                                Button::new("cancel-autocaption", "Cancel")
+                                    .size(ButtonSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(on_project(&self.project, |project, cx| {
+                                        project.cancel_autocaption(cx)
+                                    })),
+                            )
+                            .into_any_element(),
+                        None => Button::new("auto-captions", "✨ Auto captions")
+                            .size(ButtonSize::Small)
+                            .full_width()
+                            .on_click(cx.listener(|this, _, window, cx| this.auto_captions(window, cx)))
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(Label::new("Speech:").muted())
+                            .children(crate::autocaption::Language::ALL.map(|language| {
+                                Button::new(language.label(), language.label())
+                                    .size(ButtonSize::XSmall)
+                                    .variant(if project.caption_language == language {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .on_click(on_project(&self.project, move |project, cx| {
+                                        project.caption_language = language;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
                     .child(Label::new(format!("{selected}/{total} selected")).muted())
                     .child(
                         div()
@@ -343,13 +448,7 @@ impl Browser {
                                     .variant(ButtonVariant::Outline)
                                     .size(ButtonSize::Small)
                                     .on_click(on_project(&self.project, |project, cx| {
-                                        let start = project.playhead;
-                                        let id = project.captions.add_caption(start);
-                                        project.select_caption(
-                                            id,
-                                            crate::captions::SelectMode::Replace,
-                                            cx,
-                                        );
+                                        project.add_caption(cx)
                                     })),
                             )
                             .child(

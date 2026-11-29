@@ -293,6 +293,10 @@ impl TextInput {
             .unwrap_or(self.content.len())
     }
 
+    pub(crate) fn content(&self) -> &str {
+        &self.content
+    }
+
     /// Replaces the text without announcing a change (it came from outside).
     pub(crate) fn set_content(&mut self, content: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = content.into();

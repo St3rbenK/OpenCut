@@ -226,6 +226,11 @@ impl CaptionTrack {
             .sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
     }
 
+    /// Same captions, ignoring the selection.
+    pub(crate) fn content_eq(&self, other: &Self) -> bool {
+        self.captions == other.captions
+    }
+
     pub(crate) fn get(&self, id: CaptionId) -> Option<&Caption> {
         self.captions.iter().find(|caption| caption.id == id)
     }

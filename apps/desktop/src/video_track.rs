@@ -129,6 +129,11 @@ impl VideoTrack {
         self.next_id
     }
 
+    /// Same media, clips and transitions, ignoring the selection.
+    pub(crate) fn content_eq(&self, other: &Self) -> bool {
+        self.media == other.media && self.clips == other.clips && self.transitions == other.transitions
+    }
+
     pub(crate) fn media(&self) -> &[MediaAsset] {
         &self.media
     }

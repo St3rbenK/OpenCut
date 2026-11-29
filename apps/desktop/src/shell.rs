@@ -6,7 +6,7 @@ use crate::panels::{Browser, Inspector, Preview, Timeline};
 use crate::project::Project;
 use crate::theme::ActiveTheme;
 
-actions!(opencut, [SelectAll, SplitClip]);
+actions!(opencut, [SelectAll, SplitClip, Undo, Redo]);
 
 const KEY_CONTEXT: &str = "Shell";
 
@@ -14,6 +14,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("secondary-a", SelectAll, Some(KEY_CONTEXT)),
         KeyBinding::new("secondary-b", SplitClip, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-z", Undo, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-shift-z", Redo, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-y", Redo, Some(KEY_CONTEXT)),
     ]);
     crate::components::bind_text_input_keys(cx);
 }
@@ -82,6 +85,12 @@ impl Render for Shell {
                     }
                     cx.notify();
                 })
+            }))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                this.with_project(cx, |project, cx| project.undo(cx))
+            }))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| {
+                this.with_project(cx, |project, cx| project.redo(cx))
             }))
             .on_action(cx.listener(|this, _: &SplitClip, _, cx| {
                 this.with_project(cx, |project, cx| project.split_at_playhead(cx))

@@ -17,6 +17,8 @@ The timeline works like CapCut's:
 - **Transitions**: click the square on a cut between two clips. Dissolve, fade to black, wipe or slide, 0.1–3 s, set in the inspector.
 - **Text**: the Text tab adds a text, title or label at the playhead. Type its words in the inspector, style it like captions, and drag it in the preview to place it.
 - **Zoom**: the −/+ buttons or Cmd/Ctrl + scroll; the tracks scroll sideways.
+- **Undo / redo**: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z (or Ctrl+Y), also in the timeline toolbar. A drag or a burst of typing is one step.
+- **Auto captions** (Captions tab): transcribes the timeline's speech into timed captions with [whisper.cpp](https://github.com/ggml-org/whisper.cpp), on this computer. Pick the language (or Auto) and a model: Faster (base, 82 MB) or Better (small, 264 MB), downloaded once into the app data folder and checked by SHA-256. The result replaces the captions as one undoable step. The test that runs a real model is ignored by default: `OPENCUT_SPEECH_FIXTURE=clip.mp4 cargo test -p opencut-desktop -- --ignored transcribes`. Build it with `GGML_NATIVE=OFF` for binaries that run on other machines.
 - **Export video** renders the timeline to an MP4 with transitions, text and captions burned in: H.264 from the system encoder (VideoToolbox on macOS, Media Foundation on Windows), falling back to MPEG-4 where there is none, and AAC sound. Size and frame rate follow the first clip, up to 1080p.
 
 ## Captions

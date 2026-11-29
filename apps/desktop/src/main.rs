@@ -7,11 +7,13 @@ use gpui::{
 };
 
 mod audio;
+mod autocaption;
 mod caption_render;
 mod captions;
 mod components;
 mod export;
 mod frames;
+mod history;
 mod panels;
 mod project;
 mod render;

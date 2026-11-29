@@ -21,6 +21,9 @@ permissions:
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   CARGO_TERM_COLOR: always
+  # whisper.cpp (automatic captions): build for any CPU of the target, not
+  # just the build machine's, so the app doesn't crash on older processors.
+  GGML_NATIVE: "OFF"
 
 jobs:
   macos:
@@ -69,6 +72,12 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           for arch in aarch64 x86_64; do
+            if [ "$arch" = x86_64 ]; then
+              # Intel Macs from 2013 on have AVX2.
+              export CMAKE_OSX_ARCHITECTURES=x86_64 GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
+            else
+              export CMAKE_OSX_ARCHITECTURES=arm64
+            fi
             FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-$arch" \
               cargo build --release -p opencut-desktop --target "$arch-apple-darwin"
           done
@@ -140,6 +149,8 @@ jobs:
           export FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-windows-x86_64"
           export LIBCLANG_PATH="C:/Program Files/LLVM/bin"
           export PATH="$FFMPEG_DIR/bin:$PATH"
+          # x86-64 PCs that run Windows 10/11 have AVX2.
+          export GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
           cargo test --release -p opencut-media
           cargo build --release -p opencut-desktop
 
@@ -189,6 +200,9 @@ jobs:
             - Text: add titles and labels, type them in the inspector, drag them in the preview.
             - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove)
               and change font size, color, bold, italic, background and position together. Import and export `.srt`.
+            - **Auto captions**: the timeline's speech becomes timed captions (Portuguese, English, Spanish or
+              detected automatically). Runs on your computer; the speech model (82 or 264 MB) downloads once.
+            - **Undo / redo**: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z (or Ctrl+Y).
             - **Export video**: an MP4 (H.264 + AAC) with transitions, text and captions burned in.
 
             **Downloads**

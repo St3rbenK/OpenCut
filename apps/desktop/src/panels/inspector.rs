@@ -27,8 +27,7 @@ impl Inspector {
         cx.subscribe(&text, |this, _, TextChanged(content), cx| {
             if let Some((which, id)) = this.editing {
                 this.track.update(cx, |project, cx| {
-                    project.track_mut(which).set_text(id, content.to_string());
-                    cx.notify();
+                    project.set_item_text(which, id, content.to_string(), cx);
                 });
             }
         })
@@ -46,9 +45,12 @@ impl Inspector {
                         .map(|item| (which, item.id, item.text.clone()))
                 });
             let editing = single.as_ref().map(|(which, id, _)| (*which, *id));
-            if editing != this.editing {
+            let content = single
+                .map(|(_, _, text)| text.replace('\n', " "))
+                .unwrap_or_default();
+            // A new item, or its text changed from elsewhere (undo).
+            if editing != this.editing || this.text.read(cx).content() != content.as_str() {
                 this.editing = editing;
-                let content = single.map(|(_, _, text)| text.replace('\n', " ")).unwrap_or_default();
                 this.text.update(cx, |input, cx| input.set_content(content, cx));
             }
             cx.notify();

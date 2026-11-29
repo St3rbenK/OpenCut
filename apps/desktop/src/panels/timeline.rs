@@ -134,6 +134,14 @@ impl Timeline {
             start_value,
             moved: 0.0,
         });
+        // A drag is one undo step, whatever it ends up changing. Reordering
+        // records its own step when the clip is dropped.
+        if matches!(
+            kind,
+            DragKind::TrimClip(..) | DragKind::MoveItems(_) | DragKind::TrimItem(..)
+        ) {
+            self.project.update(cx, |project, _| project.checkpoint());
+        }
         if kind == DragKind::Playhead {
             let time = self.time_at(event.position.x, span);
             self.project.update(cx, |project, cx| project.seek(time, cx));
@@ -548,6 +556,7 @@ impl Render for Timeline {
         let playhead = project.playhead;
         let playing = project.is_playing();
         let exporting = project.export_progress();
+        let (can_undo, can_redo) = (project.can_undo(), project.can_redo());
         let fraction = move |time: f64| relative((time / span) as f32);
 
         // Ticks a readable distance apart at this zoom.
@@ -606,6 +615,20 @@ impl Render for Timeline {
                             .size(ButtonSize::Small)
                             .variant(ButtonVariant::Outline)
                             .on_click(on_project(&self.project, |project, cx| project.toggle_play(cx))),
+                    )
+                    .child(
+                        Button::new("undo", "↶ Undo")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(!can_undo)
+                            .on_click(on_project(&self.project, |project, cx| project.undo(cx))),
+                    )
+                    .child(
+                        Button::new("redo", "↷ Redo")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(!can_redo)
+                            .on_click(on_project(&self.project, |project, cx| project.redo(cx))),
                     )
                     .child(
                         Button::new("split", "Split (S)")

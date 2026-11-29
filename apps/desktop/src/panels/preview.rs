@@ -212,6 +212,7 @@ impl Render for Preview {
                                     );
                                     this.project.update(cx, |project, cx| {
                                         project.select_item(TextTrack::Texts, id, mode, cx);
+                                        project.checkpoint();
                                     });
                                     this.drag = Some(TextDrag {
                                         id,
