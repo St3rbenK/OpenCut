@@ -21,6 +21,8 @@ pub struct EncodeSettings {
     pub frame_rate: u32,
     /// Audio sample rate; `write_audio` takes stereo samples at this rate.
     pub sample_rate: u32,
+    /// Video bits per pixel per frame: 0.15 is good, ~9 Mb/s at 1080p30.
+    pub bits_per_pixel: f32,
 }
 
 /// Writes an MP4 from BGRA frames and interleaved stereo `f32` audio.
@@ -79,9 +81,9 @@ impl Encoder {
             video.set_frame_rate(Some(Rational(fps, 1)));
             video.set_gop(fps as u32 * 2);
             video.set_max_b_frames(0);
-            // About 0.15 bits per pixel: ~9 Mb/s for 1080p30.
-            let bit_rate = (width as f64 * height as f64 * fps as f64 * 0.15) as usize;
-            video.set_bit_rate(bit_rate.clamp(1_000_000, 40_000_000));
+            let bits = settings.bits_per_pixel.clamp(0.02, 1.0) as f64;
+            let bit_rate = (width as f64 * height as f64 * fps as f64 * bits) as usize;
+            video.set_bit_rate(bit_rate.clamp(500_000, 120_000_000));
             if global_header {
                 video.set_flags(codec::Flags::GLOBAL_HEADER);
             }

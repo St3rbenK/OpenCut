@@ -31,10 +31,82 @@ pub(crate) struct Clip {
     /// Sound level, 1.0 as recorded.
     #[serde(default = "full_volume")]
     pub volume: f32,
+    /// How the picture sits in the frame when their shapes differ.
+    #[serde(default)]
+    pub fit: FitMode,
 }
 
 fn full_volume() -> f32 {
     1.0
+}
+
+/// How a clip's picture fills a frame of another shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum FitMode {
+    /// All of the picture, with bars where shapes differ.
+    #[default]
+    Fit,
+    /// The whole frame, cropping what overflows.
+    Fill,
+}
+
+/// The video's shape, like CapCut's ratio menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Aspect {
+    /// The first clip's own shape.
+    #[default]
+    Original,
+    Landscape16x9,
+    Portrait9x16,
+    Square,
+    Portrait4x5,
+    Landscape4x3,
+}
+
+impl Aspect {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Original,
+        Self::Landscape16x9,
+        Self::Portrait9x16,
+        Self::Square,
+        Self::Portrait4x5,
+        Self::Landscape4x3,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Landscape16x9 => "16:9",
+            Self::Portrait9x16 => "9:16",
+            Self::Square => "1:1",
+            Self::Portrait4x5 => "4:5",
+            Self::Landscape4x3 => "4:3",
+        }
+    }
+
+    /// Where it's used, as a hint in the menu.
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Original => "Same as the first clip",
+            Self::Landscape16x9 => "YouTube",
+            Self::Portrait9x16 => "TikTok, Reels, Shorts",
+            Self::Square => "Instagram post",
+            Self::Portrait4x5 => "Instagram portrait",
+            Self::Landscape4x3 => "Classic",
+        }
+    }
+
+    /// The 1080p frame for this shape.
+    fn size(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Original => None,
+            Self::Landscape16x9 => Some((1920, 1080)),
+            Self::Portrait9x16 => Some((1080, 1920)),
+            Self::Square => Some((1080, 1080)),
+            Self::Portrait4x5 => Some((1080, 1350)),
+            Self::Landscape4x3 => Some((1440, 1080)),
+        }
+    }
 }
 
 pub(crate) type LaneId = u64;
@@ -178,6 +250,8 @@ pub(crate) const MAX_TRANSITION: f64 = 3.0;
 pub(crate) struct FrameSource {
     pub path: PathBuf,
     pub time: f64,
+    /// Cover the frame (cropping) instead of fitting inside it.
+    pub fill: bool,
 }
 
 /// What to show at one moment of the timeline.
@@ -206,6 +280,9 @@ pub(crate) struct VideoTrack {
     /// Extra video and audio tracks, bottom to top.
     #[serde(default)]
     lanes: Vec<Lane>,
+    /// The video's shape.
+    #[serde(default)]
+    aspect: Aspect,
     next_id: u64,
 }
 
@@ -221,6 +298,7 @@ impl VideoTrack {
             && self.clips == other.clips
             && self.transitions == other.transitions
             && self.lanes == other.lanes
+            && self.aspect == other.aspect
     }
 
     pub(crate) fn media(&self) -> &[MediaAsset] {
@@ -278,6 +356,7 @@ impl VideoTrack {
             source_start: 0.0,
             duration,
             volume: 1.0,
+            fit: FitMode::Fit,
         });
         Some(id)
     }
@@ -335,6 +414,7 @@ impl VideoTrack {
             source_start: left.source_start + offset,
             duration: left.duration - offset,
             volume: left.volume,
+            fit: left.fit,
         };
         left.duration = offset;
         let left_id = left.id;
@@ -443,8 +523,35 @@ impl VideoTrack {
         }
     }
 
-    /// The picture size: the first clip with a picture, or 1080p.
+    pub(crate) fn aspect(&self) -> Aspect {
+        self.aspect
+    }
+
+    pub(crate) fn set_aspect(&mut self, aspect: Aspect) {
+        self.aspect = aspect;
+    }
+
+    pub(crate) fn set_fit(&mut self, clip: ClipId, fit: FitMode) {
+        if let Some(clip) = self.clips.iter_mut().find(|c| c.id == clip) {
+            clip.fit = fit;
+        }
+    }
+
+    /// The first picture's frame rate, or 30.
+    pub(crate) fn frame_rate(&self) -> f64 {
+        let main = self.clips.iter().map(|clip| clip.media);
+        let lanes = self.lanes.iter().flat_map(|lane| lane.clips.iter().map(|clip| clip.media));
+        main.chain(lanes)
+            .find_map(|media| self.asset(media).and_then(|asset| asset.info.video))
+            .map_or(30.0, |video| video.frame_rate)
+    }
+
+    /// The frame size at 1080p-class resolution: the chosen shape, or the
+    /// first clip with a picture, or 1080p.
     pub(crate) fn output_size(&self) -> (u32, u32) {
+        if let Some(size) = self.aspect.size() {
+            return size;
+        }
         let main = self.clips.iter().map(|clip| clip.media);
         let lanes = self.lanes.iter().flat_map(|lane| lane.clips.iter().map(|clip| clip.media));
         main.chain(lanes)
@@ -458,6 +565,7 @@ impl VideoTrack {
         Some(FrameSource {
             path: asset.path.clone(),
             time: placed.source_time(time),
+            fill: placed.clip.fit == FitMode::Fill,
         })
     }
 
@@ -674,6 +782,7 @@ impl VideoTrack {
                     source: FrameSource {
                         path: asset.path.clone(),
                         time: clip.source_time(time),
+                        fill: false,
                     },
                     scale: clip.scale,
                     position: clip.position,
@@ -1040,5 +1149,23 @@ mod tests {
         assert_eq!((main.start, main.end, main.sources.len()), (0.0, 14.0, 2));
         assert!(track.transcription_plan(CaptionSource::Lane(9999)).is_none());
         let _ = a;
+    }
+
+    #[test]
+    fn the_format_sets_the_frame() {
+        let mut track = VideoTrack::default();
+        let a = track.add_media("a.mp4".into(), with_video(4.0));
+        let clip = track.append(a).unwrap();
+        assert_eq!(track.output_size(), (640, 360), "original: the first clip's size");
+        track.set_aspect(Aspect::Portrait9x16);
+        assert_eq!(track.output_size(), (1080, 1920));
+        track.set_fit(clip, FitMode::Fill);
+        let FramePlan::Single(source) = track.frame_plan(1.0) else { panic!() };
+        assert!(source.fill);
+        // A split keeps how the halves fill the frame.
+        let right = track.split_at(2.0).unwrap();
+        let FramePlan::Single(source) = track.frame_plan(3.0) else { panic!() };
+        assert!(source.fill);
+        let _ = right;
     }
 }

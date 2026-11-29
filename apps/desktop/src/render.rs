@@ -14,7 +14,7 @@ use crate::video_track::{FramePlan, FrameSource, Overlay, TransitionKind};
 pub(crate) struct Decoders {
     size: (u32, u32),
     upscale: bool,
-    open: HashMap<(PathBuf, u8), VideoDecoder>,
+    open: HashMap<(PathBuf, u8, bool), VideoDecoder>,
 }
 
 impl Decoders {
@@ -31,13 +31,15 @@ impl Decoders {
     }
 
     fn frame(&mut self, source: &FrameSource, side: u8) -> Option<VideoFrame> {
-        let key = (source.path.clone(), side);
+        let key = (source.path.clone(), side, source.fill);
         if !self.open.contains_key(&key) {
             if self.open.len() >= 8 {
                 self.open.clear();
             }
             let decoder = VideoDecoder::open(&source.path, self.size.0, self.size.1).ok()?;
-            let decoder = if self.upscale {
+            let decoder = if source.fill {
+                decoder.with_cover()
+            } else if self.upscale {
                 decoder.with_upscale()
             } else {
                 decoder
@@ -86,7 +88,8 @@ impl Decoders {
     }
 }
 
-/// Black with `frame` centered on it.
+/// Black with `frame` centered on it; a frame bigger than the canvas
+/// (filling it) is cropped around its center.
 pub(crate) fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<u8> {
     let mut canvas = [0u8, 0, 0, 255].repeat(width as usize * height as usize);
     let Some(frame) = frame else {
@@ -96,9 +99,12 @@ pub(crate) fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<
     let h = frame.height.min(height) as usize;
     let left = (width as usize - w) / 2;
     let top = (height as usize - h) / 2;
+    let crop_x = (frame.width as usize - w) / 2;
+    let crop_y = (frame.height as usize - h) / 2;
     let source_row = frame.width as usize * 4;
     for y in 0..h {
-        let src = &frame.bgra[y * source_row..y * source_row + w * 4];
+        let row = (crop_y + y) * source_row + crop_x * 4;
+        let src = &frame.bgra[row..row + w * 4];
         let start = ((top + y) * width as usize + left) * 4;
         canvas[start..start + w * 4].copy_from_slice(src);
     }
@@ -256,5 +262,19 @@ mod tests {
         let px = |x: usize, y: usize| canvas[(y * 8 + x) * 4];
         assert_eq!((px(6, 0), px(7, 1)), (200, 200));
         assert_eq!((px(5, 0), px(6, 2)), (0, 0));
+    }
+
+    #[test]
+    fn a_filling_frame_is_cropped_around_its_center() {
+        // 6 wide, 2 high: columns 0..6 hold their own index.
+        let mut bgra = Vec::new();
+        for _ in 0..2 {
+            for x in 0..6u8 {
+                bgra.extend_from_slice(&[x, x, x, 255]);
+            }
+        }
+        let frame = VideoFrame { width: 6, height: 2, bgra, time: 0.0 };
+        let out = layer(2, 2, Some(&frame));
+        assert_eq!((out[0], out[4]), (2, 3), "the middle two columns");
     }
 }

@@ -336,6 +336,8 @@ impl Render for Inspector {
             volume: f32,
             has_audio: bool,
             overlay: Option<(f32, (f32, f32))>,
+            /// Main-track clips: how the picture fills the frame.
+            fit: Option<crate::video_track::FitMode>,
         }
         let clip = project.video.selected().and_then(|id| {
             if let Some((lane, clip)) = project.video.lane_clip(id) {
@@ -351,6 +353,7 @@ impl Render for Inspector {
                     volume: clip.volume,
                     has_audio: asset.info.has_audio,
                     overlay: video.then_some((clip.scale, clip.position)),
+                    fit: None,
                 });
             }
             let placed = project.video.placed().find(|placed| placed.clip.id == id)?;
@@ -365,6 +368,7 @@ impl Render for Inspector {
                 volume: placed.clip.volume,
                 has_audio: asset.info.has_audio,
                 overlay: None,
+                fit: asset.info.video.map(|_| placed.clip.fit),
             })
         });
         if let Some(clip) = clip {
@@ -478,10 +482,32 @@ impl Render for Inspector {
                         })),
                     ))
             });
+            let fit = clip.fit.map(|current| {
+                use crate::video_track::FitMode;
+                section(
+                    "In the frame",
+                    div().flex().gap_1().children([(FitMode::Fit, "Fit"), (FitMode::Fill, "Fill")].map(
+                        |(mode, name)| {
+                            let project = self.track.clone();
+                            Button::new(SharedString::from(format!("fit-{name}")), name)
+                                .size(ButtonSize::Small)
+                                .variant(if current == mode {
+                                    ButtonVariant::Default
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .on_click(move |_, _, cx| {
+                                    project.update(cx, |project, cx| project.set_fit(id, mode, cx))
+                                })
+                        },
+                    )),
+                )
+            });
             return panel
                 .child(Label::new(clip.title))
                 .child(div().text_sm().child(clip.name))
                 .child(Separator::horizontal())
+                .when_some(fit, |this, fit| this.child(fit))
                 .when_some(sound, |this, sound| this.child(sound))
                 .when_some(layout, |this, layout| this.child(layout))
                 .child(Separator::horizontal())

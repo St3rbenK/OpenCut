@@ -101,6 +101,10 @@ pub(crate) struct Project {
     autocaption: Option<ExportProgress>,
     /// The project file, once saved or opened.
     pub file: Option<PathBuf>,
+    /// Resolution, frame rate and quality for the next export.
+    pub export_options: crate::export::ExportOptions,
+    /// The export window is open.
+    pub export_dialog: bool,
     /// The edit as last saved (or opened), to tell unsaved changes.
     saved: EditState,
     /// Media whose files weren't found when the project was opened.
@@ -137,6 +141,8 @@ impl Project {
             export: None,
             autocaption: None,
             file: None,
+            export_options: crate::export::ExportOptions::default(),
+            export_dialog: false,
             saved: EditState {
                 captions: CaptionTrack::default(),
                 texts: CaptionTrack::default(),
@@ -613,8 +619,21 @@ impl Project {
         cx.notify();
     }
 
+    pub(crate) fn set_aspect(&mut self, aspect: crate::video_track::Aspect, cx: &mut Context<Self>) {
+        self.checkpoint();
+        self.video.set_aspect(aspect);
+        cx.notify();
+    }
+
+    pub(crate) fn set_fit(&mut self, clip: ClipId, fit: crate::video_track::FitMode, cx: &mut Context<Self>) {
+        self.checkpoint();
+        self.video.set_fit(clip, fit);
+        cx.notify();
+    }
+
     /// Asks where to save, then renders the timeline to an MP4 in the background.
     pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
+        self.export_dialog = false;
         if self.export.is_some() {
             return;
         }
@@ -655,6 +674,7 @@ impl Project {
             captions: self.captions.clone(),
             texts: self.texts.clone(),
             duration: self.duration(),
+            options: self.export_options,
         };
         let events = crate::export::spawn(job, path.clone(), cancel.clone());
         self.export = Some(ExportProgress {

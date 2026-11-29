@@ -15,8 +15,122 @@ use crate::render::Decoders;
 use crate::video_track::VideoTrack;
 
 const SAMPLE_RATE: u32 = 48_000;
-/// Exports fit in this box, keeping the first clip's shape.
-const MAX_SIZE: (u32, u32) = (1920, 1080);
+const AUDIO_BIT_RATE: f64 = 192_000.0;
+
+/// Output height (or width, for portrait) of an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Resolution {
+    /// The project's own frame size.
+    Source,
+    P720,
+    P1080,
+    P1440,
+    P2160,
+}
+
+impl Resolution {
+    pub(crate) const ALL: [Self; 5] = [Self::P720, Self::P1080, Self::P1440, Self::P2160, Self::Source];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Same as video",
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "2K",
+            Self::P2160 => "4K",
+        }
+    }
+
+    fn short_side(self) -> Option<u32> {
+        match self {
+            Self::Source => None,
+            Self::P720 => Some(720),
+            Self::P1080 => Some(1080),
+            Self::P1440 => Some(1440),
+            Self::P2160 => Some(2160),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportQuality {
+    Smaller,
+    Recommended,
+    Higher,
+}
+
+impl ExportQuality {
+    pub(crate) const ALL: [Self; 3] = [Self::Smaller, Self::Recommended, Self::Higher];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Smaller => "Smaller file",
+            Self::Recommended => "Recommended",
+            Self::Higher => "Higher quality",
+        }
+    }
+
+    fn bits_per_pixel(self) -> f32 {
+        match self {
+            Self::Smaller => 0.08,
+            Self::Recommended => 0.15,
+            Self::Higher => 0.25,
+        }
+    }
+}
+
+/// Frame rates offered; `None` keeps the video's own.
+pub(crate) const FRAME_RATES: [Option<u32>; 6] = [None, Some(24), Some(25), Some(30), Some(50), Some(60)];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExportOptions {
+    pub resolution: Resolution,
+    pub frame_rate: Option<u32>,
+    pub quality: ExportQuality,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            resolution: Resolution::P1080,
+            frame_rate: None,
+            quality: ExportQuality::Recommended,
+        }
+    }
+}
+
+/// The encoder settings for exporting `video` with `options`.
+pub(crate) fn encode_settings(video: &VideoTrack, options: ExportOptions) -> EncodeSettings {
+    let (base_width, base_height) = video.output_size();
+    let (width, height) = match options.resolution.short_side() {
+        Some(short) => {
+            let scale = short as f64 / base_width.min(base_height) as f64;
+            (
+                (base_width as f64 * scale).round() as u32,
+                (base_height as f64 * scale).round() as u32,
+            )
+        }
+        None => (base_width, base_height),
+    };
+    EncodeSettings {
+        width: width.max(2) & !1,
+        height: height.max(2) & !1,
+        frame_rate: options
+            .frame_rate
+            .unwrap_or_else(|| video.frame_rate().round().clamp(1.0, 60.0) as u32),
+        sample_rate: SAMPLE_RATE,
+        bits_per_pixel: options.quality.bits_per_pixel(),
+    }
+}
+
+/// About how big the file will be, in bytes.
+pub(crate) fn estimated_size(settings: &EncodeSettings, duration: f64) -> f64 {
+    let video = settings.width as f64
+        * settings.height as f64
+        * settings.frame_rate as f64
+        * settings.bits_per_pixel as f64;
+    (video + AUDIO_BIT_RATE) * duration / 8.0
+}
 
 pub(crate) enum ExportEvent {
     Progress(f32),
@@ -30,36 +144,7 @@ pub(crate) struct ExportJob {
     pub captions: CaptionTrack,
     pub texts: CaptionTrack,
     pub duration: f64,
-}
-
-impl ExportJob {
-    /// Size and frame rate from the first clip with a picture.
-    fn settings(&self) -> EncodeSettings {
-        let first = self.video.placed().find_map(|placed| {
-            self.video
-                .asset(placed.clip.media)
-                .and_then(|asset| asset.info.video)
-        });
-        let (width, height, frame_rate) = match first {
-            Some(video) => {
-                let scale = (MAX_SIZE.0 as f64 / video.width as f64)
-                    .min(MAX_SIZE.1 as f64 / video.height as f64)
-                    .min(1.0);
-                (
-                    (video.width as f64 * scale) as u32,
-                    (video.height as f64 * scale) as u32,
-                    video.frame_rate.round().clamp(1.0, 60.0) as u32,
-                )
-            }
-            None => (MAX_SIZE.0, MAX_SIZE.1, 30),
-        };
-        EncodeSettings {
-            width,
-            height,
-            frame_rate,
-            sample_rate: SAMPLE_RATE,
-        }
-    }
+    pub options: ExportOptions,
 }
 
 pub(crate) fn spawn(
@@ -93,7 +178,7 @@ fn run(
     if job.duration <= 0.0 {
         return Err("The timeline is empty".into());
     }
-    let settings = job.settings();
+    let settings = encode_settings(&job.video, job.options);
     let mut encoder =
         Encoder::create(path, settings).map_err(|error| format!("Could not start the file: {error}"))?;
     let (width, height) = encoder.size();
@@ -190,6 +275,7 @@ mod tests {
             video,
             captions,
             texts: CaptionTrack::default(),
+            options: ExportOptions { resolution: Resolution::Source, ..ExportOptions::default() },
         };
         let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
         let encoder = loop {
@@ -268,6 +354,7 @@ mod tests {
             video,
             captions: CaptionTrack::default(),
             texts,
+            options: ExportOptions { resolution: Resolution::Source, ..ExportOptions::default() },
         };
         let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
         loop {
@@ -323,6 +410,7 @@ mod tests {
             video,
             captions: CaptionTrack::default(),
             texts: CaptionTrack::default(),
+            options: ExportOptions { resolution: Resolution::Source, ..ExportOptions::default() },
         };
         let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
         loop {
@@ -351,5 +439,67 @@ mod tests {
         }
         assert!(peak > 0.05, "the audio lane should be heard: {peak}");
         let _ = std::fs::remove_file(out);
+    }
+
+    #[test]
+    fn export_size_follows_format_and_resolution() {
+        use crate::video_track::Aspect;
+        let path = fixture();
+        let info = media::probe(&path).unwrap();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path, info);
+        video.append(id);
+        let size = |video: &VideoTrack, resolution| {
+            let s = encode_settings(video, ExportOptions { resolution, ..ExportOptions::default() });
+            (s.width, s.height, s.frame_rate)
+        };
+        assert_eq!(size(&video, Resolution::Source), (160, 90, 30));
+        assert_eq!(size(&video, Resolution::P1080), (1920, 1080, 30));
+        video.set_aspect(Aspect::Portrait9x16);
+        assert_eq!(size(&video, Resolution::P720), (720, 1280, 30));
+        let settings = encode_settings(&video, ExportOptions::default());
+        let megabytes = estimated_size(&settings, 60.0) / 1e6;
+        assert!(megabytes > 30.0 && megabytes < 100.0, "{megabytes}");
+    }
+
+    /// A 16:9 clip in a 9:16 export: Fit leaves black bars, Fill covers.
+    #[test]
+    fn vertical_export_fits_or_fills() {
+        use crate::video_track::{Aspect, FitMode};
+        let path = fixture();
+        let info = media::probe(&path).unwrap();
+        for (fit, expect_bars) in [(FitMode::Fit, true), (FitMode::Fill, false)] {
+            let mut video = VideoTrack::default();
+            let id = video.add_media(path.clone(), info.clone());
+            let clip = video.append(id).unwrap();
+            video.trim(clip, crate::captions::Edge::End, -2.0);
+            video.set_aspect(Aspect::Portrait9x16);
+            video.set_fit(clip, fit);
+            let out = std::env::temp_dir().join(format!("opencut-fit-{}-{fit:?}.mp4", std::process::id()));
+            let job = ExportJob {
+                duration: video.duration(),
+                video,
+                captions: CaptionTrack::default(),
+                texts: CaptionTrack::default(),
+                options: ExportOptions { resolution: Resolution::P720, ..ExportOptions::default() },
+            };
+            let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
+            loop {
+                match events.recv().unwrap() {
+                    ExportEvent::Done { .. } => break,
+                    ExportEvent::Failed(error) => panic!("{error}"),
+                    ExportEvent::Progress(_) => {}
+                }
+            }
+            let probed = media::probe(&out).unwrap().video.unwrap();
+            assert_eq!((probed.width, probed.height), (720, 1280));
+            let mut decoder = media::VideoDecoder::open(&out, 72, 128).unwrap();
+            let frame = decoder.frame_at(0.5).unwrap().unwrap();
+            // Near the top edge, middle column.
+            let i = ((4 * frame.width + frame.width / 2) * 4) as usize;
+            let red = frame.bgra[i + 2];
+            assert_eq!(red < 40, expect_bars, "{fit:?}: top edge red = {red}");
+            let _ = std::fs::remove_file(out);
+        }
     }
 }

@@ -28,6 +28,7 @@ pub struct VideoDecoder {
     start: f64,
     max_size: (u32, u32),
     upscale: bool,
+    cover: bool,
     scaler: Option<(scaling::Context, u32, u32)>,
     /// Latest decoded frame at or before the last request.
     current: Option<(f64, ffmpeg::frame::Video)>,
@@ -65,6 +66,7 @@ impl VideoDecoder {
             start,
             max_size: (max_width.max(2), max_height.max(2)),
             upscale: false,
+            cover: false,
             scaler: None,
             current: None,
             pending: None,
@@ -74,6 +76,14 @@ impl VideoDecoder {
 
     /// Also scales frames up to fill the size, not only down.
     pub fn with_upscale(mut self) -> Self {
+        self.upscale = true;
+        self
+    }
+
+    /// Scales frames to cover the whole size instead of fitting inside it
+    /// (the caller crops the overflow).
+    pub fn with_cover(mut self) -> Self {
+        self.cover = true;
         self.upscale = true;
         self
     }
@@ -143,8 +153,11 @@ impl VideoDecoder {
     fn convert(&mut self, frame: &ffmpeg::frame::Video, time: f64) -> Result<VideoFrame, Error> {
         let (source_width, source_height) = (frame.width(), frame.height());
         let (max_width, max_height) = self.max_size;
-        let scale = (max_width as f64 / source_width as f64)
-            .min(max_height as f64 / source_height as f64);
+        let (across, down) = (
+            max_width as f64 / source_width as f64,
+            max_height as f64 / source_height as f64,
+        );
+        let scale = if self.cover { across.max(down) } else { across.min(down) };
         let scale = if self.upscale { scale } else { scale.min(1.0) };
         let width = ((source_width as f64 * scale) as u32).max(2) & !1;
         let height = ((source_height as f64 * scale) as u32).max(2) & !1;

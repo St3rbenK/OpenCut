@@ -224,6 +224,134 @@ impl Shell {
         self.after_saving_changes(window, cx, move |project, cx| project.open_file(path, cx));
     }
 
+    /// The export window: resolution, frame rate and quality, with the
+    /// file size to expect.
+    fn export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::export::{ExportQuality, FRAME_RATES, Resolution, encode_settings, estimated_size};
+        let theme = *window.theme();
+        let colors = theme.colors;
+        let project = self.project.read(cx);
+        let options = project.export_options;
+        let settings = encode_settings(&project.video, options);
+        let size = estimated_size(&settings, project.duration());
+        let source_fps = project.video.frame_rate().round() as u32;
+
+        let row = |title: &'static str, content: gpui::AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(colors.muted_foreground).child(title))
+                .child(content)
+        };
+        let choice = |id: String, label: String, selected: bool| {
+            Button::new(gpui::SharedString::from(id), label)
+                .size(ButtonSize::Small)
+                .variant(if selected { ButtonVariant::Default } else { ButtonVariant::Outline })
+        };
+        let set = |change: Box<dyn Fn(&mut crate::export::ExportOptions)>| {
+            let project = self.project.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                project.update(cx, |project, cx| {
+                    change(&mut project.export_options);
+                    cx.notify();
+                })
+            }
+        };
+        let resolutions = div().flex().flex_wrap().gap_1().children(Resolution::ALL.map(|resolution| {
+            choice(format!("res-{}", resolution.label()), resolution.label().into(), options.resolution == resolution)
+                .on_click(set(Box::new(move |o| o.resolution = resolution)))
+        }));
+        let rates = div().flex().flex_wrap().gap_1().children(FRAME_RATES.map(|rate| {
+            let label = match rate {
+                Some(fps) => format!("{fps} fps"),
+                None => format!("Same ({source_fps} fps)"),
+            };
+            choice(format!("fps-{rate:?}"), label, options.frame_rate == rate)
+                .on_click(set(Box::new(move |o| o.frame_rate = rate)))
+        }));
+        let qualities = div().flex().flex_wrap().gap_1().children(ExportQuality::ALL.map(|quality| {
+            choice(format!("q-{}", quality.label()), quality.label().into(), options.quality == quality)
+                .on_click(set(Box::new(move |o| o.quality = quality)))
+        }));
+
+        let card = div()
+            .id("export-dialog")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w(px(440.))
+            .p_5()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.popover)
+            .text_color(colors.popover_foreground)
+            .shadow_lg()
+            // Clicks inside don't close it.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().text_lg().font_weight(FontWeight::BOLD).child("Export"))
+            .child(row("Resolution", resolutions.into_any_element()))
+            .child(row("Frame rate", rates.into_any_element()))
+            .child(row("Quality", qualities.into_any_element()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(format!(
+                        "{} × {} · {} fps · MP4 (H.264 + AAC) · about {:.0} MB",
+                        settings.width,
+                        settings.height,
+                        settings.frame_rate,
+                        (size / 1e6).max(1.0)
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("export-cancel", "Cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.with_project(cx, |project, cx| {
+                                    project.export_dialog = false;
+                                    cx.notify();
+                                })
+                            })),
+                    )
+                    .child(
+                        Button::new("export-go", "Export…").on_click(cx.listener(|this, _, _, cx| {
+                            this.with_project(cx, |project, cx| project.export(cx))
+                        })),
+                    ),
+            );
+
+        deferred(
+            div()
+                .id("export-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.45))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.with_project(cx, |project, cx| {
+                            project.export_dialog = false;
+                            cx.notify();
+                        })
+                    }),
+                )
+                .child(card),
+        )
+        .with_priority(2)
+        .into_any_element()
+    }
+
     fn top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = *window.theme();
         let colors = theme.colors;
@@ -388,6 +516,11 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
         let top_bar = self.top_bar(window, cx);
+        let export_dialog = self
+            .project
+            .read(cx)
+            .export_dialog
+            .then(|| self.export_dialog(window, cx));
 
         div()
             .key_context(KEY_CONTEXT)
@@ -471,6 +604,7 @@ impl Render for Shell {
             .size_full()
             .bg(colors.background)
             .text_color(colors.foreground)
+            .relative()
             .child(top_bar)
             .child(
                 div()
@@ -483,5 +617,6 @@ impl Render for Shell {
                     .child(self.inspector.clone()),
             )
             .child(self.timeline.clone())
+            .when_some(export_dialog, |this, dialog| this.child(dialog))
     }
 }

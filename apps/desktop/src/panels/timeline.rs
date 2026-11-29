@@ -891,7 +891,10 @@ impl Render for Timeline {
                         None => this.child(
                             Button::new("export", "Export video")
                                 .size(ButtonSize::Small)
-                                .on_click(on_project(&self.project, |project, cx| project.export(cx))),
+                                .on_click(on_project(&self.project, |project, cx| {
+                                    project.export_dialog = true;
+                                    cx.notify();
+                                })),
                         ),
                     }),
             )

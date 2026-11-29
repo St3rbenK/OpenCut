@@ -35,6 +35,8 @@ pub(crate) struct Preview {
     image: Option<Arc<RenderImage>>,
     frame_bounds: Rc<Cell<Bounds<Pixels>>>,
     drag: Option<TextDrag>,
+    /// The format menu is open.
+    choosing_format: bool,
 }
 
 impl Preview {
@@ -67,6 +69,7 @@ impl Preview {
             image: None,
             frame_bounds: Rc::new(Cell::new(Bounds::default())),
             drag: None,
+            choosing_format: false,
         }
     }
 
@@ -230,6 +233,27 @@ impl Render for Preview {
         let playing = project.is_playing();
         let duration = project.duration();
         let frame_bounds = self.frame_bounds.clone();
+        let aspect = project.video.aspect();
+        let formats = self.choosing_format.then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_1()
+                .children(crate::video_track::Aspect::ALL.map(|choice| {
+                    Button::new(choice.label(), format!("{} · {}", choice.label(), choice.hint()))
+                        .size(ButtonSize::XSmall)
+                        .variant(if choice == aspect {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choosing_format = false;
+                            this.project.update(cx, |project, cx| project.set_aspect(choice, cx));
+                        }))
+                }))
+        });
 
         div()
             .flex()
@@ -309,7 +333,17 @@ impl Render for Preview {
                                 format_duration(playhead),
                                 format_duration(duration)
                             )),
+                    )
+                    .child(
+                        Button::new("format", format!("Format: {} ▾", aspect.label()))
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choosing_format = !this.choosing_format;
+                                cx.notify();
+                            })),
                     ),
             )
+            .when_some(formats, |this, formats| this.child(formats))
     }
 }
