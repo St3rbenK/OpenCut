@@ -111,8 +111,10 @@ function configureFlags(target: Platform, host: Platform): string[] {
         // Windows' own threads, so the DLLs need nothing but the system.
         "--disable-pthreads",
         "--enable-w32threads",
-        // The system's H.264/AAC encoders (h264_mf), for exporting.
+        // The system's H.264/AAC encoders (h264_mf), for exporting; the
+        // encoder needs Direct3D 11 to build.
         "--enable-mediafoundation",
+        "--enable-d3d11va",
       );
       break;
     }
