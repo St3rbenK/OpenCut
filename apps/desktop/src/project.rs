@@ -500,6 +500,34 @@ impl Project {
         cx.notify();
     }
 
+    pub(crate) fn set_speed(&mut self, clip: ClipId, speed: f64, cx: &mut Context<Self>) {
+        self.checkpoint_coalesced(format!("speed-{clip}"));
+        self.video.set_speed(clip, speed);
+        self.playhead = self.playhead.min(self.duration());
+        if self.playing {
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_fades(&mut self, clip: ClipId, fade_in: f64, fade_out: f64, cx: &mut Context<Self>) {
+        self.checkpoint_coalesced(format!("fades-{clip}"));
+        self.video.set_fades(clip, fade_in, fade_out);
+        if self.playing {
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_lane_duck(&mut self, lane: LaneId, duck: bool, cx: &mut Context<Self>) {
+        self.checkpoint();
+        self.video.set_lane_duck(lane, duck);
+        if self.playing {
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn set_volume(&mut self, clip: ClipId, volume: f32, cx: &mut Context<Self>) {
         self.checkpoint_coalesced(format!("volume-{clip}"));
         self.video.set_volume(clip, volume);

@@ -338,6 +338,8 @@ impl Render for Inspector {
             overlay: Option<(f32, (f32, f32))>,
             /// Main-track clips: how the picture fills the frame.
             fit: Option<crate::video_track::FitMode>,
+            /// Audio lanes: (lane, ducked under the other tracks).
+            duck: Option<(crate::video_track::LaneId, bool)>,
         }
         let clip = project.video.selected().and_then(|id| {
             if let Some((lane, clip)) = project.video.lane_clip(id) {
@@ -354,6 +356,7 @@ impl Render for Inspector {
                     has_audio: asset.info.has_audio,
                     overlay: video.then_some((clip.scale, clip.position)),
                     fit: None,
+                    duck: (!video).then_some((lane.id, lane.duck)),
                 });
             }
             let placed = project.video.placed().find(|placed| placed.clip.id == id)?;
@@ -369,6 +372,7 @@ impl Render for Inspector {
                 has_audio: asset.info.has_audio,
                 overlay: None,
                 fit: asset.info.video.map(|_| placed.clip.fit),
+                duck: None,
             })
         });
         if let Some(clip) = clip {
@@ -388,6 +392,119 @@ impl Render for Inspector {
                     project.update(cx, |project, cx| project.set_volume(id, value, cx))
                 }
             };
+            let (speed, fade_in, fade_out, length) =
+                project.video.timing(id).unwrap_or((1.0, 0.0, 0.0, clip.duration));
+            let set_speed = |value: f64| {
+                let project = self.track.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    project.update(cx, |project, cx| project.set_speed(id, value, cx))
+                }
+            };
+            let speed_section = section(
+                "Speed",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("speed-down", "−")
+                                    .size(ButtonSize::IconSmall)
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(set_speed(((speed - 0.05) * 100.0).round() / 100.0)),
+                            )
+                            .child(div().min_w(px(56.)).text_center().text_sm().child(format!("{speed:.2}×")))
+                            .child(
+                                Button::new("speed-up", "+")
+                                    .size(ButtonSize::IconSmall)
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(set_speed(((speed + 0.05) * 100.0).round() / 100.0)),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        [0.25, 0.5, 1.0, 1.5, 2.0, 4.0].map(|preset: f64| {
+                            Button::new(SharedString::from(format!("speed-{preset}")), format!("{preset}×"))
+                                .size(ButtonSize::XSmall)
+                                .variant(if (speed - preset).abs() < 1e-6 {
+                                    ButtonVariant::Default
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .on_click(set_speed(preset))
+                        }),
+                    ))
+                    .child(div().text_xs().text_color(colors.muted_foreground).child(
+                        "The voice keeps its pitch. The clip gets shorter when faster.",
+                    )),
+            );
+            let fades = clip.has_audio.then(|| {
+                let set_fades = |fade_in: f64, fade_out: f64| {
+                    let project = self.track.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        project.update(cx, |project, cx| project.set_fades(id, fade_in, fade_out, cx))
+                    }
+                };
+                let longest = (length / 2.0).min(crate::video_track::MAX_FADE);
+                let stepper = |name: &'static str, value: f64, on: Box<dyn Fn(f64) -> (f64, f64)>| {
+                    let down = on(((value - 0.25) * 4.0).round() / 4.0);
+                    let up = on(((value + 0.25) * 4.0).round() / 4.0);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().w(px(60.)).text_xs().child(name))
+                        .child(
+                            Button::new(SharedString::from(format!("{name}-down")), "−")
+                                .size(ButtonSize::IconSmall)
+                                .variant(ButtonVariant::Outline)
+                                .disabled(value <= 0.0)
+                                .on_click(set_fades(down.0, down.1)),
+                        )
+                        .child(div().min_w(px(48.)).text_center().text_sm().child(format!("{value:.2} s")))
+                        .child(
+                            Button::new(SharedString::from(format!("{name}-up")), "+")
+                                .size(ButtonSize::IconSmall)
+                                .variant(ButtonVariant::Outline)
+                                .disabled(value >= longest - 1e-6)
+                                .on_click(set_fades(up.0, up.1)),
+                        )
+                };
+                section(
+                    "Sound fades",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(stepper("Fade in", fade_in, Box::new(move |v| (v, fade_out))))
+                        .child(stepper("Fade out", fade_out, Box::new(move |v| (fade_in, v)))),
+                )
+            });
+            let duck = clip.duck.map(|(lane, ducked)| {
+                let project = self.track.clone();
+                section(
+                    "This audio track",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Button::new("duck", if ducked { "✓ Auto-duck on" } else { "Auto-duck" })
+                                .size(ButtonSize::Small)
+                                .variant(if ducked { ButtonVariant::Default } else { ButtonVariant::Outline })
+                                .on_click(move |_, _, cx| {
+                                    project.update(cx, |project, cx| project.set_lane_duck(lane, !ducked, cx))
+                                }),
+                        )
+                        .child(div().text_xs().text_color(colors.muted_foreground).child(
+                            "Lowers this track (music) while the other tracks have sound, \
+                             like a voice, and brings it back after.",
+                        )),
+                )
+            });
             let sound = clip.has_audio.then(|| {
                 section(
                     "Volume",
@@ -509,6 +626,9 @@ impl Render for Inspector {
                 .child(Separator::horizontal())
                 .when_some(fit, |this, fit| this.child(fit))
                 .when_some(sound, |this, sound| this.child(sound))
+                .when_some(fades, |this, fades| this.child(fades))
+                .when_some(duck, |this, duck| this.child(duck))
+                .child(speed_section)
                 .when_some(layout, |this, layout| this.child(layout))
                 .child(Separator::horizontal())
                 .child(row("Starts at", format_duration(clip.start)))

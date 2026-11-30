@@ -20,6 +20,7 @@ mod project;
 mod project_file;
 mod render;
 mod shell;
+mod stretch;
 mod theme;
 mod update;
 mod video_track;

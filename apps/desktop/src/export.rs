@@ -502,4 +502,59 @@ mod tests {
             let _ = std::fs::remove_file(out);
         }
     }
+
+    /// The 3 s red/green/blue clip at 2× with a fade-out: 1.5 s long, each
+    /// color for half a second, and the sound fading to nothing.
+    #[test]
+    fn exports_speed_and_fades() {
+        let path = fixture();
+        let info = media::probe(&path).unwrap();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path, info);
+        let clip = video.append(id).unwrap();
+        video.set_speed(clip, 2.0);
+        video.set_fades(clip, 0.0, 0.5);
+        assert!((video.duration() - 1.5).abs() < 1e-9);
+
+        let out = std::env::temp_dir().join(format!("opencut-speed-{}.mp4", std::process::id()));
+        let job = ExportJob {
+            duration: video.duration(),
+            video,
+            captions: CaptionTrack::default(),
+            texts: CaptionTrack::default(),
+            options: ExportOptions { resolution: Resolution::Source, ..ExportOptions::default() },
+        };
+        let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
+        loop {
+            match events.recv().unwrap() {
+                ExportEvent::Done { .. } => break,
+                ExportEvent::Failed(error) => panic!("{error}"),
+                ExportEvent::Progress(_) => {}
+            }
+        }
+        let probed = media::probe(&out).unwrap();
+        assert!((probed.duration - 1.5).abs() < 0.1, "{}", probed.duration);
+
+        let mut decoder = media::VideoDecoder::open(&out, 160, 90).unwrap();
+        let mut color = |time: f64| {
+            let f = decoder.frame_at(time).unwrap().unwrap();
+            let (r, g, b) = (f.bgra[2], f.bgra[1], f.bgra[0]);
+            if r > g && r > b { 'r' } else if g > b { 'g' } else { 'b' }
+        };
+        assert_eq!((color(0.25), color(0.75), color(1.25)), ('r', 'g', 'b'));
+
+        let mut sound = media::AudioDecoder::open(&out, 48_000).unwrap();
+        let mut samples = Vec::new();
+        while let Some(chunk) = sound.next_samples().unwrap() {
+            samples.extend(chunk);
+        }
+        let peak = |from: f64, to: f64| {
+            let (a, b) = ((from * 48_000.0) as usize * 2, (to * 48_000.0) as usize * 2);
+            samples[a..b.min(samples.len())].iter().fold(0.0f32, |p, s| p.max(s.abs()))
+        };
+        let steady = peak(0.3, 0.7);
+        assert!(steady > 0.05, "the tone plays at 2×: {steady}");
+        assert!(peak(1.42, 1.48) < steady * 0.2, "faded out at the end");
+        let _ = std::fs::remove_file(out);
+    }
 }
