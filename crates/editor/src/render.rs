@@ -11,14 +11,14 @@ use crate::video_track::{FramePlan, FrameSource, Overlay, TransitionKind};
 
 /// Open decoders, one per file and side of a transition (so a transition
 /// within one file doesn't seek back and forth).
-pub(crate) struct Decoders {
+pub struct Decoders {
     size: (u32, u32),
     upscale: bool,
     open: HashMap<(PathBuf, u8, bool), VideoDecoder>,
 }
 
 impl Decoders {
-    pub(crate) fn new(size: (u32, u32), upscale: bool) -> Self {
+    pub fn new(size: (u32, u32), upscale: bool) -> Self {
         Self {
             size,
             upscale,
@@ -26,7 +26,7 @@ impl Decoders {
         }
     }
 
-    pub(crate) fn size(&self) -> (u32, u32) {
+    pub fn size(&self) -> (u32, u32) {
         self.size
     }
 
@@ -51,7 +51,7 @@ impl Decoders {
 
     /// The finished frame: `plan` for the main track, then each overlay
     /// on top in order. BGRA at the decoders' size.
-    pub(crate) fn render_with(&mut self, plan: &FramePlan, overlays: &[Overlay]) -> Vec<u8> {
+    pub fn render_with(&mut self, plan: &FramePlan, overlays: &[Overlay]) -> Vec<u8> {
         let mut canvas = self.render(plan);
         let (width, height) = self.size;
         for (index, overlay) in overlays.iter().enumerate() {
@@ -64,7 +64,7 @@ impl Decoders {
     }
 
     /// The main track's frame for `plan`, BGRA at the decoders' size.
-    pub(crate) fn render(&mut self, plan: &FramePlan) -> Vec<u8> {
+    pub fn render(&mut self, plan: &FramePlan) -> Vec<u8> {
         let (width, height) = self.size;
         match plan {
             FramePlan::Black => layer(width, height, None),
@@ -90,7 +90,7 @@ impl Decoders {
 
 /// Black with `frame` centered on it; a frame bigger than the canvas
 /// (filling it) is cropped around its center.
-pub(crate) fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<u8> {
+pub fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<u8> {
     let mut canvas = [0u8, 0, 0, 255].repeat(width as usize * height as usize);
     let Some(frame) = frame else {
         return canvas;
@@ -113,7 +113,7 @@ pub(crate) fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<
 
 /// Pastes `frame` scaled by `scale`, centered on `position` (0..1 of the
 /// canvas) and kept inside it. Bilinear sampling.
-pub(crate) fn paste_scaled(
+pub fn paste_scaled(
     canvas: &mut [u8],
     width: u32,
     height: u32,
@@ -150,7 +150,7 @@ pub(crate) fn paste_scaled(
 }
 
 /// `a` giving way to `b` at `progress` (0 → 1).
-pub(crate) fn blend(
+pub fn blend(
     kind: TransitionKind,
     progress: f32,
     a: &[u8],

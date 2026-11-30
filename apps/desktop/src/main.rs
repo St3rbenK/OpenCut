@@ -7,23 +7,17 @@ use gpui::{
 };
 
 mod audio;
-mod autocaption;
-mod caption_render;
-mod captions;
+// The editing engine, shared with the Android app.
+use editor::{
+    autocaption, captions, export, history, paths, project_file, render, video_track,
+};
 mod components;
-mod export;
 mod frames;
-mod history;
 mod panels;
-mod paths;
 mod project;
-mod project_file;
-mod render;
 mod shell;
-mod stretch;
 mod theme;
 mod update;
-mod video_track;
 
 use shell::Shell;
 
@@ -57,6 +51,7 @@ fn main() {
             let _ = opened_urls.send(url);
         }
     });
+    editor::set_app_version(update::VERSION);
     application.run(move |cx: &mut App| {
         shell::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);

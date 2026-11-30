@@ -12,7 +12,7 @@ const LIMIT: usize = 200;
 const COALESCE: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Debug)]
-pub(crate) struct EditState {
+pub struct EditState {
     pub captions: CaptionTrack,
     pub texts: CaptionTrack,
     pub video: VideoTrack,
@@ -20,7 +20,7 @@ pub(crate) struct EditState {
 
 impl EditState {
     /// Same edit, ignoring what is selected.
-    pub(crate) fn same_content(&self, other: &Self) -> bool {
+    pub fn same_content(&self, other: &Self) -> bool {
         self.captions.content_eq(&other.captions)
             && self.texts.content_eq(&other.texts)
             && self.video.content_eq(&other.video)
@@ -28,7 +28,7 @@ impl EditState {
 }
 
 #[derive(Default)]
-pub(crate) struct History {
+pub struct History {
     undo: Vec<EditState>,
     redo: Vec<EditState>,
     last: Option<(String, Instant)>,
@@ -36,14 +36,14 @@ pub(crate) struct History {
 
 impl History {
     /// Remembers the state from before an edit.
-    pub(crate) fn record(&mut self, before: EditState) {
+    pub fn record(&mut self, before: EditState) {
         self.last = None;
         self.push(before);
     }
 
     /// Like `record`, but repeated edits with the same key in quick
     /// succession (keystrokes in one field) become one step.
-    pub(crate) fn record_coalesced(&mut self, key: String, before: EditState) {
+    pub fn record_coalesced(&mut self, key: String, before: EditState) {
         let now = Instant::now();
         let same = self
             .last
@@ -70,7 +70,7 @@ impl History {
 
     /// The state to go back to, skipping snapshots that match `current`
     /// (an edit that started but changed nothing, like a click on a clip).
-    pub(crate) fn undo(&mut self, current: EditState) -> Option<EditState> {
+    pub fn undo(&mut self, current: EditState) -> Option<EditState> {
         self.last = None;
         while let Some(previous) = self.undo.pop() {
             if !previous.same_content(&current) {
@@ -81,18 +81,18 @@ impl History {
         None
     }
 
-    pub(crate) fn redo(&mut self, current: EditState) -> Option<EditState> {
+    pub fn redo(&mut self, current: EditState) -> Option<EditState> {
         self.last = None;
         let next = self.redo.pop()?;
         self.undo.push(current);
         Some(next)
     }
 
-    pub(crate) fn can_undo(&self) -> bool {
+    pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
 
-    pub(crate) fn can_redo(&self) -> bool {
+    pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
 }

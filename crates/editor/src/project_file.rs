@@ -12,7 +12,7 @@ use crate::captions::CaptionTrack;
 use crate::history::EditState;
 use crate::video_track::{MediaId, VideoTrack};
 
-pub(crate) const EXTENSION: &str = "opencut";
+pub const EXTENSION: &str = "opencut";
 const FORMAT: &str = "opencut-project";
 const VERSION: u32 = 1;
 
@@ -32,7 +32,7 @@ struct ProjectFile {
 }
 
 /// A project read from disk.
-pub(crate) struct Loaded {
+pub struct Loaded {
     pub state: EditState,
     /// Media whose files weren't found.
     pub missing: Vec<MediaId>,
@@ -59,7 +59,7 @@ fn relative_to(target: &Path, base: &Path) -> Option<PathBuf> {
     Some(relative)
 }
 
-pub(crate) fn save(path: &Path, state: &EditState, original: Option<&Path>) -> Result<(), String> {
+pub fn save(path: &Path, state: &EditState, original: Option<&Path>) -> Result<(), String> {
     let folder = path.parent().unwrap_or(Path::new("."));
     let relative_paths = state
         .video
@@ -70,7 +70,7 @@ pub(crate) fn save(path: &Path, state: &EditState, original: Option<&Path>) -> R
     let file = ProjectFile {
         format: FORMAT.into(),
         version: VERSION,
-        app_version: crate::update::VERSION.into(),
+        app_version: crate::app_version().into(),
         original: original.map(Path::to_path_buf),
         relative_paths,
         video: state.video.clone(),
@@ -87,7 +87,7 @@ pub(crate) fn save(path: &Path, state: &EditState, original: Option<&Path>) -> R
     std::fs::rename(&partial, path).map_err(|error| format!("Could not save: {error}"))
 }
 
-pub(crate) fn load(path: &Path) -> Result<Loaded, String> {
+pub fn load(path: &Path) -> Result<Loaded, String> {
     let json = std::fs::read_to_string(path).map_err(|error| format!("Could not open: {error}"))?;
     let file: ProjectFile =
         serde_json::from_str(&json).map_err(|error| format!("Not an OpenCut project: {error}"))?;
@@ -142,7 +142,7 @@ mod tests {
 
     fn fixture() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/media/tests/fixtures/rgb-3s.mp4")
+            .join("../media/tests/fixtures/rgb-3s.mp4")
             .canonicalize()
             .unwrap()
     }

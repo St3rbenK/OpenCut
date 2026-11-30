@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-use crate::audio::TrackAudio;
+use crate::mixer::TrackAudio;
 use crate::video_track::AudioSource;
 
 /// Whisper listens at 16 kHz.
@@ -25,17 +25,17 @@ const MODEL_BASE_URL: &str =
 /// The language spoken, or automatic detection. Every model knows all of
 /// them, so picking another language never needs a download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Language {
+pub struct Language {
     /// Whisper's code, or "auto".
     code: &'static str,
     name: &'static str,
 }
 
 impl Language {
-    pub(crate) const AUTO: Self = Self { code: "auto", name: "Auto" };
+    pub const AUTO: Self = Self { code: "auto", name: "Auto" };
 
     /// Common languages, named in their own language.
-    pub(crate) const ALL: [Self; 31] = [
+    pub const ALL: [Self; 31] = [
         Self::AUTO,
         Self { code: "pt", name: "Português" },
         Self { code: "en", name: "English" },
@@ -69,7 +69,7 @@ impl Language {
         Self { code: "gl", name: "Galego" },
     ];
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         self.name
     }
 
@@ -78,7 +78,7 @@ impl Language {
     }
 
     /// The computer's language when it is in the list, else automatic.
-    pub(crate) fn from_system() -> Self {
+    pub fn from_system() -> Self {
         let locale = sys_locale::get_locale().unwrap_or_default().to_lowercase();
         let prefix = locale.split(['-', '_']).next().unwrap_or_default();
         Self::ALL
@@ -90,7 +90,7 @@ impl Language {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Quality {
+pub enum Quality {
     Fast,
     Better,
     Best,
@@ -125,9 +125,9 @@ impl Quality {
         }
     }
 
-    pub(crate) const ALL: [Self; 3] = [Self::Fast, Self::Better, Self::Best];
+    pub const ALL: [Self; 3] = [Self::Fast, Self::Better, Self::Best];
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Fast => "Faster",
             Self::Better => "Better",
@@ -136,11 +136,11 @@ impl Quality {
     }
 
     /// The download size in MB, for the prompt.
-    pub(crate) fn megabytes(self) -> u64 {
+    pub fn megabytes(self) -> u64 {
         self.model().size / 1_000_000
     }
 
-    pub(crate) fn is_downloaded(self) -> bool {
+    pub fn is_downloaded(self) -> bool {
         let model = self.model();
         model_path(&model).metadata().is_ok_and(|meta| meta.len() == model.size)
     }
@@ -155,7 +155,7 @@ fn model_path(model: &Model) -> PathBuf {
     models_dir().join(model.file)
 }
 
-pub(crate) enum Event {
+pub enum Event {
     Downloading(f32),
     Reading,
     Transcribing(f32),
@@ -164,7 +164,7 @@ pub(crate) enum Event {
 }
 
 /// Downloads a model without transcribing anything.
-pub(crate) fn spawn_download(quality: Quality, cancel: Arc<AtomicBool>) -> flume::Receiver<Event> {
+pub fn spawn_download(quality: Quality, cancel: Arc<AtomicBool>) -> flume::Receiver<Event> {
     let (events, receiver) = flume::unbounded();
     std::thread::Builder::new()
         .name("model-download".into())
@@ -184,7 +184,7 @@ pub(crate) fn spawn_download(quality: Quality, cancel: Arc<AtomicBool>) -> flume
     receiver
 }
 
-pub(crate) fn spawn(
+pub fn spawn(
     plan: Vec<AudioSource>,
     duration: f64,
     quality: Quality,
@@ -440,7 +440,7 @@ mod tests {
             panic!("set OPENCUT_SPEECH_FIXTURE to a video or audio file with speech");
         };
         let tone = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/media/tests/fixtures/rgb-3s.mp4");
+            .join("../media/tests/fixtures/rgb-3s.mp4");
         let mut video = VideoTrack::default();
         let main = video.add_media(tone.clone(), media::probe(&tone).unwrap());
         video.append(main);

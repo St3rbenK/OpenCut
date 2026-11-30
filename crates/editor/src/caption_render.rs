@@ -41,7 +41,7 @@ const BOX_PADDING_Y: f32 = 2.;
 const GAP: f32 = 4.;
 const BACKGROUND_ALPHA: f32 = 0.7;
 
-pub(crate) struct CaptionPainter {
+pub struct CaptionPainter {
     /// Regular, bold, italic, bold italic; any may be missing.
     faces: [Option<FontVec>; 4],
 }
@@ -61,7 +61,7 @@ struct Block<'a> {
 }
 
 impl CaptionPainter {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let faces = FONT_FILES.map(|candidates| {
             candidates.iter().find_map(|path| {
                 let data = std::fs::read(path).ok()?;
@@ -72,12 +72,12 @@ impl CaptionPainter {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_font(&self) -> bool {
+    pub fn has_font(&self) -> bool {
         self.faces[0].is_some()
     }
 
     /// Draws `captions` onto a BGRA frame.
-    pub(crate) fn draw<'a>(
+    pub fn draw<'a>(
         &self,
         bgra: &mut [u8],
         width: u32,

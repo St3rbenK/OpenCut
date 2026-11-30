@@ -8,10 +8,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) type CaptionId = u64;
+pub type CaptionId = u64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum CaptionPosition {
+pub enum CaptionPosition {
     Top,
     Middle,
     #[default]
@@ -19,9 +19,9 @@ pub(crate) enum CaptionPosition {
 }
 
 impl CaptionPosition {
-    pub(crate) const ALL: [Self; 3] = [Self::Top, Self::Middle, Self::Bottom];
+    pub const ALL: [Self; 3] = [Self::Top, Self::Middle, Self::Bottom];
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Top => "Top",
             Self::Middle => "Middle",
@@ -31,16 +31,16 @@ impl CaptionPosition {
 }
 
 /// Text colors offered in the inspector, as 0xRRGGBB.
-pub(crate) const CAPTION_COLORS: [u32; 8] = [
+pub const CAPTION_COLORS: [u32; 8] = [
     0xFFFFFF, 0x000000, 0xFFD60A, 0xFF453A, 0x32D74B, 0x0A84FF, 0xBF5AF2, 0xFF9F0A,
 ];
 
-pub(crate) const MIN_FONT_SIZE: f32 = 12.0;
-pub(crate) const MAX_FONT_SIZE: f32 = 96.0;
+pub const MIN_FONT_SIZE: f32 = 12.0;
+pub const MAX_FONT_SIZE: f32 = 96.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct CaptionStyle {
+pub struct CaptionStyle {
     pub font_size: f32,
     pub color: u32,
     pub bold: bool,
@@ -64,7 +64,7 @@ impl Default for CaptionStyle {
 
 /// One style edit, applied to every selected caption.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum StyleChange {
+pub enum StyleChange {
     FontSizeBy(f32),
     Color(u32),
     Bold(bool),
@@ -90,7 +90,7 @@ impl StyleChange {
 
 /// A style field across the selection: one shared value, or mixed.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Shared<T> {
+pub enum Shared<T> {
     Same(T),
     Mixed,
 }
@@ -105,14 +105,14 @@ impl<T: PartialEq + Copy> Shared<T> {
         })
     }
 
-    pub(crate) fn is(self, value: T) -> bool {
+    pub fn is(self, value: T) -> bool {
         self == Self::Same(value)
     }
 }
 
 /// The style of the selection, field by field.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SelectionStyle {
+pub struct SelectionStyle {
     pub font_size: Shared<f32>,
     pub color: Shared<u32>,
     pub bold: Shared<bool>,
@@ -122,7 +122,7 @@ pub(crate) struct SelectionStyle {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Caption {
+pub struct Caption {
     pub id: CaptionId,
     /// Seconds from the start of the timeline.
     pub start: f64,
@@ -136,16 +136,16 @@ pub(crate) struct Caption {
 }
 
 /// Shortest item a trim may leave, in seconds.
-pub(crate) const MIN_ITEM: f64 = 0.1;
+pub const MIN_ITEM: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Edge {
+pub enum Edge {
     Start,
     End,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SelectMode {
+pub enum SelectMode {
     /// Select only this caption.
     Replace,
     /// Add or remove this caption (Cmd/Ctrl-click).
@@ -155,7 +155,7 @@ pub(crate) enum SelectMode {
 }
 
 impl SelectMode {
-    pub(crate) fn from_modifiers(shift: bool, secondary: bool) -> Self {
+    pub fn from_modifiers(shift: bool, secondary: bool) -> Self {
         if shift {
             Self::Range
         } else if secondary {
@@ -167,7 +167,7 @@ impl SelectMode {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct CaptionTrack {
+pub struct CaptionTrack {
     /// Kept sorted by start time.
     captions: Vec<Caption>,
     #[serde(skip)]
@@ -179,7 +179,7 @@ pub(crate) struct CaptionTrack {
 
 impl CaptionTrack {
     #[cfg(test)]
-    pub(crate) fn demo() -> Self {
+    pub fn demo() -> Self {
         let mut track = Self::default();
         let lines = [
             "Welcome to OpenCut.",
@@ -202,11 +202,11 @@ impl CaptionTrack {
         track
     }
 
-    pub(crate) fn captions(&self) -> &[Caption] {
+    pub fn captions(&self) -> &[Caption] {
         &self.captions
     }
 
-    pub(crate) fn duration(&self) -> f64 {
+    pub fn duration(&self) -> f64 {
         self.captions
             .iter()
             .map(|caption| caption.end)
@@ -234,16 +234,16 @@ impl CaptionTrack {
     }
 
     /// Same captions, ignoring the selection.
-    pub(crate) fn content_eq(&self, other: &Self) -> bool {
+    pub fn content_eq(&self, other: &Self) -> bool {
         self.captions == other.captions
     }
 
-    pub(crate) fn get(&self, id: CaptionId) -> Option<&Caption> {
+    pub fn get(&self, id: CaptionId) -> Option<&Caption> {
         self.captions.iter().find(|caption| caption.id == id)
     }
 
     /// Adds a free-standing text item and selects it alone.
-    pub(crate) fn add_text(
+    pub fn add_text(
         &mut self,
         start: f64,
         duration: f64,
@@ -259,13 +259,13 @@ impl CaptionTrack {
         id
     }
 
-    pub(crate) fn set_text(&mut self, id: CaptionId, text: String) {
+    pub fn set_text(&mut self, id: CaptionId, text: String) {
         if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
             item.text = text;
         }
     }
 
-    pub(crate) fn set_anchor(&mut self, id: CaptionId, anchor: (f32, f32)) {
+    pub fn set_anchor(&mut self, id: CaptionId, anchor: (f32, f32)) {
         if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
             item.anchor = Some((anchor.0.clamp(0.0, 1.0), anchor.1.clamp(0.0, 1.0)));
         }
@@ -273,7 +273,7 @@ impl CaptionTrack {
 
     /// Moves every selected item by `delta` seconds, keeping their lengths
     /// and spacing; none goes before zero.
-    pub(crate) fn move_selected(&mut self, delta: f64) {
+    pub fn move_selected(&mut self, delta: f64) {
         let earliest = self
             .selected_captions()
             .map(|item| item.start)
@@ -292,7 +292,7 @@ impl CaptionTrack {
     }
 
     /// Moves one edge of an item by `delta` seconds.
-    pub(crate) fn trim(&mut self, id: CaptionId, edge: Edge, delta: f64) {
+    pub fn trim(&mut self, id: CaptionId, edge: Edge, delta: f64) {
         if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
             match edge {
                 Edge::Start => item.start = (item.start + delta).clamp(0.0, item.end - MIN_ITEM),
@@ -303,7 +303,7 @@ impl CaptionTrack {
     }
 
     /// Adds a two-second caption at `start`, styled like the selection's first caption.
-    pub(crate) fn add_caption(&mut self, start: f64) -> CaptionId {
+    pub fn add_caption(&mut self, start: f64) -> CaptionId {
         let style = self
             .selected_captions()
             .next()
@@ -317,7 +317,7 @@ impl CaptionTrack {
 
     /// Replaces the captions that overlap `start..end` with `cues`, keeping
     /// the rest: transcribing one clip doesn't wipe the others' captions.
-    pub(crate) fn replace_range(&mut self, start: f64, end: f64, cues: Vec<(f64, f64, String)>) {
+    pub fn replace_range(&mut self, start: f64, end: f64, cues: Vec<(f64, f64, String)>) {
         self.captions
             .retain(|caption| caption.end <= start || caption.start >= end);
         self.selected.clear();
@@ -327,7 +327,7 @@ impl CaptionTrack {
         }
     }
 
-    pub(crate) fn replace_all(&mut self, cues: Vec<(f64, f64, String)>) {
+    pub fn replace_all(&mut self, cues: Vec<(f64, f64, String)>) {
         self.captions.clear();
         self.selected.clear();
         self.anchor = None;
@@ -336,15 +336,15 @@ impl CaptionTrack {
         }
     }
 
-    pub(crate) fn is_selected(&self, id: CaptionId) -> bool {
+    pub fn is_selected(&self, id: CaptionId) -> bool {
         self.selected.contains(&id)
     }
 
-    pub(crate) fn selection_len(&self) -> usize {
+    pub fn selection_len(&self) -> usize {
         self.selected.len()
     }
 
-    pub(crate) fn selected_captions(&self) -> impl Iterator<Item = &Caption> {
+    pub fn selected_captions(&self) -> impl Iterator<Item = &Caption> {
         self.captions
             .iter()
             .filter(|caption| self.selected.contains(&caption.id))
@@ -356,7 +356,7 @@ impl CaptionTrack {
 
     /// Updates the selection. Returns the clicked caption's start when the
     /// playhead should jump to it (it was selected, not deselected).
-    pub(crate) fn select(&mut self, id: CaptionId, mode: SelectMode) -> Option<f64> {
+    pub fn select(&mut self, id: CaptionId, mode: SelectMode) -> Option<f64> {
         let index = self.index_of(id)?;
         let start = self.captions[index].start;
         match mode {
@@ -389,16 +389,16 @@ impl CaptionTrack {
         }
     }
 
-    pub(crate) fn select_all(&mut self) {
+    pub fn select_all(&mut self) {
         self.selected = self.captions.iter().map(|caption| caption.id).collect();
     }
 
-    pub(crate) fn clear_selection(&mut self) {
+    pub fn clear_selection(&mut self) {
         self.selected.clear();
         self.anchor = None;
     }
 
-    pub(crate) fn delete_selected(&mut self) {
+    pub fn delete_selected(&mut self) {
         let selected = std::mem::take(&mut self.selected);
         self.captions
             .retain(|caption| !selected.contains(&caption.id));
@@ -406,7 +406,7 @@ impl CaptionTrack {
     }
 
     /// Applies one style change to every selected caption.
-    pub(crate) fn apply_style(&mut self, change: StyleChange) {
+    pub fn apply_style(&mut self, change: StyleChange) {
         for caption in &mut self.captions {
             if self.selected.contains(&caption.id) {
                 change.apply(&mut caption.style);
@@ -415,7 +415,7 @@ impl CaptionTrack {
     }
 
     /// The selection's style, or `None` when nothing is selected.
-    pub(crate) fn selection_style(&self) -> Option<SelectionStyle> {
+    pub fn selection_style(&self) -> Option<SelectionStyle> {
         let styles = || self.selected_captions().map(|caption| caption.style);
         Some(SelectionStyle {
             font_size: Shared::of(styles().map(|style| style.font_size))?,
@@ -428,13 +428,13 @@ impl CaptionTrack {
     }
 
     /// Captions visible at the playhead.
-    pub(crate) fn active_at(&self, time: f64) -> impl Iterator<Item = &Caption> {
+    pub fn active_at(&self, time: f64) -> impl Iterator<Item = &Caption> {
         self.captions
             .iter()
             .filter(move |caption| caption.start <= time && time < caption.end)
     }
 
-    pub(crate) fn to_srt(&self) -> String {
+    pub fn to_srt(&self) -> String {
         srt::write(
             self.captions
                 .iter()
@@ -443,14 +443,14 @@ impl CaptionTrack {
     }
 }
 
-pub(crate) fn format_timestamp(seconds: f64) -> String {
+pub fn format_timestamp(seconds: f64) -> String {
     let total = (seconds.max(0.0) * 10.0).round() as u64;
     format!("{:02}:{:02}.{}", total / 600, (total / 10) % 60, total % 10)
 }
 
-pub(crate) mod srt {
+pub mod srt {
     /// Parses SubRip text into (start, end, text) cues. Malformed blocks are skipped.
-    pub(crate) fn parse(input: &str) -> Vec<(f64, f64, String)> {
+    pub fn parse(input: &str) -> Vec<(f64, f64, String)> {
         let input = input.trim_start_matches('\u{feff}').replace("\r\n", "\n");
         input
             .split("\n\n")
@@ -493,7 +493,7 @@ pub(crate) mod srt {
         )
     }
 
-    pub(crate) fn write<'a>(cues: impl Iterator<Item = (f64, f64, &'a str)>) -> String {
+    pub fn write<'a>(cues: impl Iterator<Item = (f64, f64, &'a str)>) -> String {
         let mut out = String::new();
         for (index, (start, end, text)) in cues.enumerate() {
             out.push_str(&format!(

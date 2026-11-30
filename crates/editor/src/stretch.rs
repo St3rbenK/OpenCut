@@ -10,7 +10,7 @@ const TOLERANCE: f64 = 0.01;
 /// Correlation is measured on every Nth frame: plenty to line up, cheaper.
 const CORRELATION_STEP: usize = 4;
 
-pub(crate) struct Stretch {
+pub struct Stretch {
     speed: f64,
     window: usize,
     hop: usize,
@@ -30,7 +30,7 @@ pub(crate) struct Stretch {
 }
 
 impl Stretch {
-    pub(crate) fn new(speed: f64, rate: u32) -> Self {
+    pub fn new(speed: f64, rate: u32) -> Self {
         let window = ((rate as f64 * WINDOW) as usize).max(64) & !1;
         let hop = window / 2;
         // A periodic Hann window: at half overlap the windows sum to one.
@@ -60,12 +60,12 @@ impl Stretch {
         self.input.len() / 2
     }
 
-    pub(crate) fn push(&mut self, samples: &[f32]) {
+    pub fn push(&mut self, samples: &[f32]) {
         self.input.extend_from_slice(samples);
     }
 
     /// Lays down every window the buffered input allows, into `out`.
-    pub(crate) fn pull(&mut self, out: &mut Vec<f32>) {
+    pub fn pull(&mut self, out: &mut Vec<f32>) {
         while self.ideal as usize + self.tolerance + self.window <= self.frames() {
             self.step(out);
         }
@@ -73,7 +73,7 @@ impl Stretch {
     }
 
     /// Flushes what's left once the input is over.
-    pub(crate) fn finish(&mut self, out: &mut Vec<f32>) {
+    pub fn finish(&mut self, out: &mut Vec<f32>) {
         if self.finished {
             return;
         }

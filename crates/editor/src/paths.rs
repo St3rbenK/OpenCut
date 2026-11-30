@@ -2,8 +2,20 @@
 //! list and the autosave, in the platform's per-user app data folder.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-pub(crate) fn app_data_dir() -> PathBuf {
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets the app data folder, for platforms that hand one to the app
+/// (Android's files dir). Call once, before anything else.
+pub fn set_app_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
+pub fn app_data_dir() -> PathBuf {
+    if let Some(dir) = DATA_DIR.get() {
+        return dir.clone();
+    }
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let base = if cfg!(target_os = "macos") {
         home().map(|home| home.join("Library/Application Support/OpenCut"))
@@ -19,7 +31,7 @@ pub(crate) fn app_data_dir() -> PathBuf {
 
 /// Unsaved work, written every little while; offered back after a crash
 /// or a close without saving.
-pub(crate) fn autosave_file() -> PathBuf {
+pub fn autosave_file() -> PathBuf {
     app_data_dir().join("autosave.opencut")
 }
 
@@ -30,7 +42,7 @@ fn recent_file() -> PathBuf {
 const MAX_RECENT: usize = 10;
 
 /// Recently opened or saved projects that still exist, newest first.
-pub(crate) fn recent_projects() -> Vec<PathBuf> {
+pub fn recent_projects() -> Vec<PathBuf> {
     std::fs::read_to_string(recent_file())
         .ok()
         .and_then(|json| serde_json::from_str::<Vec<PathBuf>>(&json).ok())
@@ -40,7 +52,7 @@ pub(crate) fn recent_projects() -> Vec<PathBuf> {
         .collect()
 }
 
-pub(crate) fn remember_project(path: &std::path::Path) {
+pub fn remember_project(path: &std::path::Path) {
     let mut recent = recent_projects();
     recent.retain(|existing| existing != path);
     recent.insert(0, path.to_path_buf());
