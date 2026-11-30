@@ -30,7 +30,8 @@ env:
 jobs:
   macos:
     name: macOS (universal)
-    runs-on: macos-15
+    # macos-15 stopped getting runners (jobs sat queued and were cancelled).
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -200,9 +201,58 @@ jobs:
             dist/*.zip
             dist/*-setup.exe
 
+  android:
+    name: Android (APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned versions
+        id: pins
+        run: |
+          echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "bun=$(sed -n 's/^bun *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.pins.outputs.bun }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache FFmpeg for Android
+        uses: actions/cache@v4
+        with:
+          path: .cache/media
+          key: ffmpeg-android-${{ hashFiles('crates/media/setup/**') }}
+
+      - name: Build the APK
+        run: |
+          sudo apt-get update && sudo apt-get install -y nasm
+          cargo install cargo-ndk --locked
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          version="${TAG#desktop-v}"
+          OPENCUT_VERSION="$version" apps/android/build-android.sh release
+          mkdir -p dist
+          cp apps/android/app/build/outputs/apk/release/app-release.apk "dist/OpenCut-$version-android.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*.apk
+
   release:
     name: Publish release
-    needs: [macos, windows]
+    needs: [macos, windows, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -252,6 +302,7 @@ jobs:
             - macOS 11+ (Apple silicon + Intel): open the `.dmg` and drag OpenCut onto Applications
             - Windows 10/11 (x64): run `OpenCut-…-setup.exe` (no administrator rights needed);
               or the portable `.zip`: unzip the whole folder and run `OpenCut.exe`
+            - Android 7.0+ (preview): `OpenCut-…-android.apk`; allow installing from your browser or files app
 
             These builds are not code-signed yet.
             - macOS: right-click OpenCut.app → Open the first time, or run

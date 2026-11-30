@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The brand mark (an octagon ring), from brand/marks/icon.svg, scaled
+     into the adaptive icon's safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <group
+        android:scaleX="0.6"
+        android:scaleY="0.6"
+        android:translateX="102.4"
+        android:translateY="102.4">
+        <path
+            android:fillColor="#000000"
+            android:pathData="M404,193.993V317.007L317.007,404H193.993L107,317.007V193.993L193.993,107H317.007L404,193.993ZM181.25,181.25V329.75H329.75V181.25H181.25Z" />
+    </group>
+</vector>
