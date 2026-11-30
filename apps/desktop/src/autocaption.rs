@@ -394,6 +394,12 @@ mod tests {
             source_start: 0.0,
             duration,
             volume: 1.0,
+            speed: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            clip_offset: 0.0,
+            clip_length: duration,
+            duck: false,
         }];
         let events = spawn(
             plan,

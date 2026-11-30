@@ -230,6 +230,8 @@ jobs:
             - **Format**: 16:9, 9:16 (TikTok/Reels/Shorts), 1:1, 4:5, 4:3 or original; clips fit or fill the frame.
             - **Export window**: resolution up to 4K, frame rate, quality, and the expected file size.
             - **Snap** and **waveforms** on the timeline.
+            - **Speed** 0.25×–4× per clip (the voice keeps its pitch), **fade in/out** per clip, and
+              **auto-duck** to lower music under a voice.
             - Import videos and audio; they go to the end of the main track.
             - Hold and drag on the ruler to move the playhead; Space plays with sound.
             - Multiple tracks: overlay videos (picture in picture, with size and position) and audio tracks for

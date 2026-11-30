@@ -28,6 +28,53 @@ const SNAP_PIXELS: f32 = 8.;
 
 /// Draws a sound outline: `peaks` (PEAKS_PER_SECOND per second of media)
 /// for `source_start..source_start + duration`, filling the element.
+/// Darkens a clip's ends where its sound fades, like CapCut's fade ramps.
+fn fade_ramps(duration: f64, fade_in: f64, fade_out: f64) -> impl IntoElement {
+    let shade = gpui::black().opacity(0.55);
+    let clear = gpui::black().opacity(0.0);
+    div()
+        .absolute()
+        .inset_0()
+        .when(fade_in > 0.0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(relative((fade_in / duration) as f32))
+                    .bg(gpui::linear_gradient(
+                        90.,
+                        gpui::linear_color_stop(shade, 0.),
+                        gpui::linear_color_stop(clear, 1.),
+                    )),
+            )
+        })
+        .when(fade_out > 0.0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(relative((fade_out / duration) as f32))
+                    .bg(gpui::linear_gradient(
+                        90.,
+                        gpui::linear_color_stop(clear, 0.),
+                        gpui::linear_color_stop(shade, 1.),
+                    )),
+            )
+        })
+}
+
+/// "2×" for clips not at normal speed.
+fn speed_badge(speed: f64) -> Option<String> {
+    ((speed - 1.0).abs() > 1e-6).then(|| {
+        let text = format!("{speed:.2}");
+        format!("{}×", text.trim_end_matches('0').trim_end_matches('.'))
+    })
+}
+
 fn waveform(peaks: Arc<Vec<f32>>, source_start: f64, duration: f64, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -575,7 +622,12 @@ impl Timeline {
                     .then(|| project.thumbnails.get(&clip.media).cloned())
                     .flatten();
                 let peaks = project.waveforms.get(&clip.media).cloned();
-                (clip.id, clip.start, clip.duration, clip.volume, name, thumbnail, clip.source_start, peaks)
+                let name = match speed_badge(clip.speed) {
+                    Some(badge) => format!("{badge} {name}"),
+                    None => name,
+                };
+                let fades = (clip.fade_in, clip.fade_out, clip.speed);
+                (clip.id, clip.start, clip.duration, clip.volume, name, thumbnail, clip.source_start, peaks, fades)
             })
             .collect();
         let lane_id = lane.id;
@@ -583,7 +635,7 @@ impl Timeline {
 
         let blocks: Vec<AnyElement> = clips
             .into_iter()
-            .map(|(id, start, duration, volume, name, thumbnail, source_start, peaks)| {
+            .map(|(id, start, duration, volume, name, thumbnail, source_start, peaks, (fade_in, fade_out, speed))| {
                 let is_selected = selected == Some(id);
                 let handles = is_selected.then(|| {
                     self.handles(
@@ -617,8 +669,9 @@ impl Timeline {
                     .bg(color.opacity(if muted { 0.2 } else { 0.5 }))
                     .border_color(if is_selected { gpui::white() } else { color.opacity(0.8) })
                     .when_some(peaks.filter(|_| kind == LaneKind::Audio), |this, peaks| {
-                        this.child(waveform(peaks, source_start, duration, gpui::white().opacity(0.35)))
+                        this.child(waveform(peaks, source_start, duration * speed, gpui::white().opacity(0.35)))
                     })
+                    .child(fade_ramps(duration, fade_in, fade_out))
                     .when_some(thumbnail, |this, image| {
                         this.child(
                             gpui::img(image)
@@ -680,6 +733,9 @@ impl Timeline {
             has_transition: bool,
             source_start: f64,
             peaks: Option<Arc<Vec<f32>>>,
+            speed: f64,
+            fade_in: f64,
+            fade_out: f64,
         }
         let clips: Vec<ClipView> = project
             .video
@@ -699,6 +755,9 @@ impl Timeline {
                 peaks: (placed.clip.volume > 0.0)
                     .then(|| project.waveforms.get(&placed.clip.media).cloned())
                     .flatten(),
+                speed: placed.clip.speed,
+                fade_in: placed.clip.fade_in,
+                fade_out: placed.clip.fade_out,
             })
             .collect();
         let count = clips.len();
@@ -753,7 +812,11 @@ impl Timeline {
                                 .object_fit(gpui::ObjectFit::Cover),
                         )
                     })
-                    .child(div().px_1().truncate().child(clip.name.clone()))
+                    .child(div().px_1().truncate().child(match speed_badge(clip.speed) {
+                        Some(badge) => format!("{badge} {}", clip.name),
+                        None => clip.name.clone(),
+                    }))
+                    .child(fade_ramps(clip.duration, clip.fade_in, clip.fade_out))
                     .when_some(clip.peaks.clone(), |this, peaks| {
                         this.child(
                             div()
@@ -763,7 +826,12 @@ impl Timeline {
                                 .bottom_0()
                                 .h(px(16.))
                                 .bg(gpui::black().opacity(0.25))
-                                .child(waveform(peaks, clip.source_start, clip.duration, gpui::white().opacity(0.45))),
+                                .child(waveform(
+                                    peaks,
+                                    clip.source_start,
+                                    clip.duration * clip.speed,
+                                    gpui::white().opacity(0.45),
+                                )),
                         )
                     })
                     .on_mouse_down(
