@@ -12,7 +12,8 @@ use crate::{Error, init};
 
 /// Video encoders to try, best first. The platform ones are H.264 from the
 /// system (no GPL code); MPEG-4 Part 2 is FFmpeg's own and always there.
-const VIDEO_ENCODERS: [&str; 4] = ["h264_videotoolbox", "h264_mf", "libopenh264", "mpeg4"];
+const VIDEO_ENCODERS: [&str; 5] =
+    ["h264_videotoolbox", "h264_mf", "h264_mediacodec", "libopenh264", "mpeg4"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EncodeSettings {
@@ -92,6 +93,10 @@ impl Encoder {
                 // Use Apple's software encoder when the hardware one can't
                 // take this size or isn't there.
                 options.set("allow_sw", "1");
+            }
+            if name == "h264_mediacodec" {
+                // Android's MediaCodec through the NDK, without a Java VM.
+                options.set("ndk_codec", "1");
             }
             if let Ok(encoder) = video.open_as_with(codec, options) {
                 opened = Some((encoder, codec, pixel, name));

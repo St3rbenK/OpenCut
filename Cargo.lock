@@ -3875,6 +3875,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "opencut-android"
+version = "0.8.0"
+dependencies = [
+ "flume",
+ "jni",
+ "opencut-editor",
+ "opencut-media",
+ "serde_json",
+]
+
+[[package]]
 name = "opencut-desktop"
 version = "0.8.0"
 dependencies = [

@@ -12,12 +12,14 @@ const FONT_FILES: [&[&str]; 4] = [
         "/Library/Fonts/Arial.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
     ],
     &[
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         "/Library/Fonts/Arial Bold.ttf",
         "C:\\Windows\\Fonts\\arialbd.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/system/fonts/Roboto-Bold.ttf",
     ],
     &[
         "/System/Library/Fonts/Supplemental/Arial Italic.ttf",

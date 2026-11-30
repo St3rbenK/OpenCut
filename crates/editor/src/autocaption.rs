@@ -73,6 +73,16 @@ impl Language {
         self.name
     }
 
+    /// Whisper's code ("pt", "en", … or "auto").
+    pub fn code_str(self) -> &'static str {
+        self.code
+    }
+
+    /// The language with this code, or automatic.
+    pub fn from_code(code: &str) -> Self {
+        Self::ALL.into_iter().find(|l| l.code == code).unwrap_or(Self::AUTO)
+    }
+
     fn code(self) -> &'static str {
         self.code
     }
