@@ -1,0 +1,239 @@
+//! `.opencut` project files: the edit as readable JSON. Media are stored by
+//! absolute path and by path relative to the project, so a project folder
+//! moved together with its media still opens; files that can't be found
+//! are reported so they can be pointed at again (Kdenlive's "relink").
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::captions::CaptionTrack;
+use crate::history::EditState;
+use crate::video_track::{MediaId, VideoTrack};
+
+pub(crate) const EXTENSION: &str = "opencut";
+const FORMAT: &str = "opencut-project";
+const VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct ProjectFile {
+    format: String,
+    version: u32,
+    app_version: String,
+    /// For an autosave: the project it was the unsaved state of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original: Option<PathBuf>,
+    #[serde(default)]
+    relative_paths: HashMap<MediaId, PathBuf>,
+    video: VideoTrack,
+    captions: CaptionTrack,
+    texts: CaptionTrack,
+}
+
+/// A project read from disk.
+pub(crate) struct Loaded {
+    pub state: EditState,
+    /// Media whose files weren't found.
+    pub missing: Vec<MediaId>,
+    /// For an autosave, the project file it belongs to.
+    pub original: Option<PathBuf>,
+}
+
+/// `target` relative to the folder `base`, with `..` where needed; `None`
+/// across drives.
+fn relative_to(target: &Path, base: &Path) -> Option<PathBuf> {
+    let target: Vec<Component> = target.components().collect();
+    let base: Vec<Component> = base.components().collect();
+    let common = target.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for _ in common..base.len() {
+        relative.push("..");
+    }
+    for part in &target[common..] {
+        relative.push(part.as_os_str());
+    }
+    Some(relative)
+}
+
+pub(crate) fn save(path: &Path, state: &EditState, original: Option<&Path>) -> Result<(), String> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let relative_paths = state
+        .video
+        .media()
+        .iter()
+        .filter_map(|asset| Some((asset.id, relative_to(&asset.path, folder)?)))
+        .collect();
+    let file = ProjectFile {
+        format: FORMAT.into(),
+        version: VERSION,
+        app_version: crate::update::VERSION.into(),
+        original: original.map(Path::to_path_buf),
+        relative_paths,
+        video: state.video.clone(),
+        captions: state.captions.clone(),
+        texts: state.texts.clone(),
+    };
+    let json = serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("Could not save: {error}"))?;
+    }
+    // Write beside, then swap in, so a crash never leaves half a project.
+    let partial = path.with_extension("opencut-partial");
+    std::fs::write(&partial, json).map_err(|error| format!("Could not save: {error}"))?;
+    std::fs::rename(&partial, path).map_err(|error| format!("Could not save: {error}"))
+}
+
+pub(crate) fn load(path: &Path) -> Result<Loaded, String> {
+    let json = std::fs::read_to_string(path).map_err(|error| format!("Could not open: {error}"))?;
+    let file: ProjectFile =
+        serde_json::from_str(&json).map_err(|error| format!("Not an OpenCut project: {error}"))?;
+    if file.format != FORMAT {
+        return Err("Not an OpenCut project".into());
+    }
+    if file.version > VERSION {
+        return Err(format!(
+            "This project was made by a newer OpenCut ({}); update to open it",
+            file.app_version
+        ));
+    }
+    let mut video = file.video;
+    let folder = path.parent().unwrap_or(Path::new("."));
+    // A file not at its old place may have moved along with the project.
+    let mut missing = Vec::new();
+    let moved: Vec<(MediaId, PathBuf)> = video
+        .media()
+        .iter()
+        .filter(|asset| !asset.path.exists())
+        .filter_map(|asset| {
+            let found = file
+                .relative_paths
+                .get(&asset.id)
+                .map(|relative| folder.join(relative))
+                .filter(|candidate| candidate.exists());
+            if found.is_none() {
+                missing.push(asset.id);
+            }
+            found.map(|path| (asset.id, path))
+        })
+        .collect();
+    for (id, path) in moved {
+        video.set_media_path(id, path);
+    }
+    Ok(Loaded {
+        state: EditState {
+            captions: file.captions,
+            texts: file.texts,
+            video,
+        },
+        missing,
+        original: file.original,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::captions::SelectMode;
+    use crate::video_track::{LaneKind, Transition, TransitionKind};
+
+    fn fixture() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/media/tests/fixtures/rgb-3s.mp4")
+            .canonicalize()
+            .unwrap()
+    }
+
+    fn sample(media: &Path) -> EditState {
+        let info = media::MediaInfo {
+            duration: 3.0,
+            video: Some(media::VideoInfo { width: 160, height: 90, frame_rate: 30.0 }),
+            has_audio: true,
+        };
+        let mut video = VideoTrack::default();
+        let id = video.add_media(media.to_path_buf(), info);
+        let first = video.append(id).unwrap();
+        video.append(id);
+        video.set_transition(first, Some(Transition { kind: TransitionKind::WipeLeft, duration: 0.8 }));
+        let music = video.add_to_lane(LaneKind::Audio, id, 1.0).unwrap();
+        video.set_volume(music, 0.4);
+        let mut captions = CaptionTrack::demo();
+        captions.select(1, SelectMode::Replace);
+        captions.apply_style(crate::captions::StyleChange::Bold(true));
+        let mut texts = CaptionTrack::default();
+        texts.add_text(0.5, 2.0, "Título".into(), Default::default(), (0.3, 0.7));
+        EditState { captions, texts, video }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("opencut-project-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_project_round_trips() {
+        let dir = temp("roundtrip");
+        let state = sample(&fixture());
+        let path = dir.join("edit.opencut");
+        save(&path, &state, None).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.missing.is_empty());
+        assert!(loaded.state.video.content_eq(&state.video));
+        assert!(loaded.state.captions.content_eq(&state.captions));
+        assert!(loaded.state.texts.content_eq(&state.texts));
+        // New items after loading don't reuse saved ids.
+        let mut captions = loaded.state.captions;
+        let id = captions.add_caption(30.0);
+        assert!(state.captions.get(id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn media_moved_with_the_project_are_found() {
+        let dir = temp("moved");
+        let original = dir.join("before");
+        std::fs::create_dir_all(original.join("media")).unwrap();
+        let clip = original.join("media/clip.mp4");
+        std::fs::copy(fixture(), &clip).unwrap();
+        save(&original.join("edit.opencut"), &sample(&clip), None).unwrap();
+
+        // Move the whole folder.
+        let moved = dir.join("after");
+        std::fs::rename(&original, &moved).unwrap();
+        let loaded = load(&moved.join("edit.opencut")).unwrap();
+        assert!(loaded.missing.is_empty());
+        assert_eq!(loaded.state.video.media()[0].path, moved.join("media/clip.mp4"));
+
+        // Delete the media: it is reported missing.
+        std::fs::remove_file(moved.join("media/clip.mp4")).unwrap();
+        let loaded = load(&moved.join("edit.opencut")).unwrap();
+        assert_eq!(loaded.missing.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_other_files() {
+        let dir = temp("reject");
+        let path = dir.join("other.opencut");
+        std::fs::write(&path, "{\"hello\": 1}").unwrap();
+        assert!(load(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn relative_paths() {
+        assert_eq!(
+            relative_to(Path::new("/a/b/media/x.mp4"), Path::new("/a/b")),
+            Some(PathBuf::from("media/x.mp4"))
+        );
+        assert_eq!(
+            relative_to(Path::new("/a/media/x.mp4"), Path::new("/a/b")),
+            Some(PathBuf::from("../media/x.mp4"))
+        );
+    }
+}

@@ -6,6 +6,9 @@ name: Media dependencies
 # ffmpeg.json at them. Run it by hand when the pinned version changes.
 
 on:
+  # Or push a tag `ffmpeg-build-<number>` (also how a fork first runs it).
+  push:
+    tags: ["ffmpeg-build-*"]
   workflow_dispatch:
     inputs:
       build:
@@ -102,7 +105,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="$(jq -r .version crates/media/setup/ffmpeg.json)"
-          tag="ffmpeg-$version-${{ inputs.build }}"
+          build="${{ inputs.build || github.ref_name }}"
+          build="${build#ffmpeg-build-}"
+          tag="ffmpeg-$version-$build"
           source="$(jq -r .source.url crates/media/setup/ffmpeg.json)"
           cd dist
           sha256sum ffmpeg-*.tar.gz > checksums.sha256
@@ -111,5 +116,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --prerelease \
-            --title "FFmpeg $version (build ${{ inputs.build }})" \
+            --title "FFmpeg $version (build $build)" \
             --notes "Shared LGPL builds of FFmpeg $version for OpenCut's media crate, built from $source by the Media dependencies workflow. Each archive holds the exact configure flags (BUILD.md) and FFmpeg's licence. Pin them with \`bun run crates/media/setup/pin.ts $tag\`."

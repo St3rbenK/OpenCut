@@ -1,12 +1,28 @@
+// Release builds on Windows run without a console window behind the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use gpui::{
     px, size, App, AppContext, Application, Bounds, SharedString, TitlebarOptions, WindowBounds,
     WindowOptions,
 };
 
+mod audio;
+mod autocaption;
+mod caption_render;
+mod captions;
 mod components;
+mod export;
+mod frames;
+mod history;
 mod panels;
+mod paths;
+mod project;
+mod project_file;
+mod render;
 mod shell;
 mod theme;
+mod update;
+mod video_track;
 
 use shell::Shell;
 
@@ -31,7 +47,17 @@ fn main() {
         }
     }
 
-    Application::new().run(|cx: &mut App| {
+    // Files opened from Finder (double-click, "Open with") arrive as URLs,
+    // possibly before the window exists; the shell picks them up.
+    let (opened_urls, opened_receiver) = flume::unbounded::<String>();
+    let application = Application::new();
+    application.on_open_urls(move |urls| {
+        for url in urls {
+            let _ = opened_urls.send(url);
+        }
+    });
+    application.run(move |cx: &mut App| {
+        shell::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
         cx.open_window(
             WindowOptions {
@@ -49,7 +75,7 @@ fn main() {
                     })
                     .detach();
 
-                    Shell::new(cx)
+                    Shell::new(opened_receiver.clone(), window, cx)
                 })
             },
         )

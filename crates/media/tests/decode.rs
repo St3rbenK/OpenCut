@@ -1,0 +1,87 @@
+//! Decodes `fixtures/rgb-3s.mp4`: 160x90 at 30 fps, one second each of red,
+//! green and blue, with a 440 Hz tone, in H.264 + AAC.
+
+use std::path::PathBuf;
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgb-3s.mp4")
+}
+
+/// The dominant channel of a BGRA frame's center pixel: 'r', 'g' or 'b'.
+fn color(frame: &media::VideoFrame) -> char {
+    let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+    let [b, g, r] = [frame.bgra[center], frame.bgra[center + 1], frame.bgra[center + 2]];
+    if r > g && r > b {
+        'r'
+    } else if g > b {
+        'g'
+    } else {
+        'b'
+    }
+}
+
+#[test]
+fn probes_streams_and_duration() {
+    let info = media::probe(&fixture()).unwrap();
+    assert!((info.duration - 3.0).abs() < 0.1, "{}", info.duration);
+    let video = info.video.unwrap();
+    assert_eq!((video.width, video.height), (160, 90));
+    assert!((video.frame_rate - 30.0).abs() < 0.01);
+    assert!(info.has_audio);
+}
+
+#[test]
+fn frames_follow_time_forward_and_backward() {
+    let mut decoder = media::VideoDecoder::open(&fixture(), 80, 80).unwrap();
+    let mut at = |time: f64| decoder.frame_at(time).unwrap().unwrap();
+
+    let first = at(0.5);
+    assert_eq!((first.width, first.height), (80, 44));
+    assert_eq!(first.bgra.len(), 80 * 44 * 4);
+    assert_eq!(color(&first), 'r');
+    // Playing forward, frame by frame.
+    for step in 0..60 {
+        let time = 0.6 + step as f64 / 30.0;
+        let frame = at(time);
+        assert!(frame.time <= time + 1e-3 && frame.time > time - 0.05, "{time} {}", frame.time);
+    }
+    assert_eq!(color(&at(1.5)), 'g');
+    assert_eq!(color(&at(2.5)), 'b');
+    // Back to the start, and a jump far ahead: both seek.
+    assert_eq!(color(&at(0.1)), 'r');
+    assert_eq!(color(&at(2.9)), 'b');
+    assert_eq!(color(&at(1.2)), 'g');
+}
+
+#[test]
+fn audio_decodes_from_any_time() {
+    let rate = 48_000;
+    let mut decoder = media::AudioDecoder::open(&fixture(), rate).unwrap();
+    let mut total = 0;
+    while let Some(samples) = decoder.next_samples().unwrap() {
+        total += samples.len();
+    }
+    let seconds = total as f64 / 2.0 / rate as f64;
+    assert!((seconds - 3.0).abs() < 0.1, "{seconds}");
+
+    decoder.seek(2.0).unwrap();
+    let mut rest = 0;
+    let mut peak = 0.0f32;
+    while let Some(samples) = decoder.next_samples().unwrap() {
+        rest += samples.len();
+        peak = samples.iter().fold(peak, |peak, s| peak.max(s.abs()));
+    }
+    let seconds = rest as f64 / 2.0 / rate as f64;
+    assert!((seconds - 1.0).abs() < 0.1, "{seconds}");
+    // FFmpeg's sine source plays at 1/8 of full scale.
+    assert!(peak > 0.05, "the tone should be audible: {peak}");
+}
+
+
+#[test]
+fn peaks_outline_the_sound() {
+    let peaks = media::peaks(&fixture(), 50).unwrap();
+    assert!((peaks.len() as f64 / 50.0 - 3.0).abs() < 0.1, "{}", peaks.len());
+    let loud = peaks.iter().filter(|p| **p > 0.05).count();
+    assert!(loud > peaks.len() * 9 / 10, "the tone plays throughout");
+}

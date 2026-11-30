@@ -1,0 +1,277 @@
+name: Desktop release
+
+# Builds the GPUI desktop app for macOS (universal: Apple silicon + Intel)
+# and Windows (x86_64), with the FFmpeg libraries it decodes with, and
+# publishes them as a GitHub release.
+# Push a tag like `desktop-v0.2.0`, or run it by hand with a tag name.
+# The builds are not code-signed or notarized yet.
+
+on:
+  push:
+    tags: ["desktop-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create, e.g. desktop-v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+  # The version the app reports (and compares with newer releases).
+  OPENCUT_VERSION: ${{ github.event.inputs.tag || github.ref_name }}
+  # whisper.cpp (automatic captions): build for any CPU of the target, not
+  # just the build machine's, so the app doesn't crash on older processors.
+  GGML_NATIVE: "OFF"
+
+jobs:
+  macos:
+    name: macOS (universal)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned versions
+        id: pins
+        run: |
+          echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "bun=$(sed -n 's/^bun *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg=$(jq -r .version crates/media/setup/ffmpeg.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.pins.outputs.bun }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: .cache/media
+          key: ffmpeg-macos-${{ hashFiles('crates/media/setup/**') }}
+
+      - name: Get FFmpeg (pinned prebuilts, both architectures)
+        run: |
+          bun run crates/media/setup/setup.ts --target macos-aarch64
+          bun run crates/media/setup/setup.ts --target macos-x86_64
+
+      - name: Test decoding
+        run: |
+          export FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-aarch64"
+          export DYLD_LIBRARY_PATH="$FFMPEG_DIR/lib"
+          cargo test --release -p opencut-media --target aarch64-apple-darwin
+
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          for arch in aarch64 x86_64; do
+            if [ "$arch" = x86_64 ]; then
+              # Intel Macs from 2013 on have AVX2.
+              export CMAKE_OSX_ARCHITECTURES=x86_64 GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
+            else
+              export CMAKE_OSX_ARCHITECTURES=arm64
+            fi
+            FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-$arch" \
+              cargo build --release -p opencut-desktop --target "$arch-apple-darwin"
+          done
+
+      - name: Bundle OpenCut.app
+        run: |
+          version="${TAG#desktop-v}"
+          arm="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-aarch64"
+          intel="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-x86_64"
+          app="dist/OpenCut.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources/FFmpeg"
+          binary="$app/Contents/MacOS/opencut-desktop"
+          lipo -create -output "$binary" \
+            target/aarch64-apple-darwin/release/opencut-desktop \
+            target/x86_64-apple-darwin/release/opencut-desktop
+          # Every FFmpeg library the app links (by @rpath name), made universal.
+          for name in $(otool -L "$binary" | awk '/@rpath\//{sub("@rpath/","",$1); print $1}'); do
+            lipo -create -output "$app/Contents/Frameworks/$name" "$arm/lib/$name" "$intel/lib/$name"
+          done
+          cp "$arm"/COPYING.LGPLv2.1 "$arm"/LICENSE.md "$arm"/BUILD.md "$app/Contents/Resources/FFmpeg/"
+          cp apps/desktop/packaging/macos/icon.icns "$app/Contents/Resources/icon.icns"
+          sed "s/__VERSION__/$version/g" apps/desktop/packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          # Ad-hoc signature: required for Apple silicon to launch the binary at all.
+          codesign --force --sign - "$app"/Contents/Frameworks/*.dylib
+          codesign --force --sign - "$app"
+          # Smoke test: the app's libraries all resolve.
+          otool -L "$binary"
+          ls -la "$app/Contents/Frameworks"
+          ditto -c -k --keepParent "$app" "dist/OpenCut-$version-macos-universal.zip"
+          # The installer: open the DMG and drag OpenCut onto Applications.
+          mkdir -p dist/dmg
+          cp -R "$app" dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "OpenCut $version" -srcfolder dist/dmg -ov -format UDZO \
+            "dist/OpenCut-$version-macos-universal.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/*.zip
+            dist/*.dmg
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned versions
+        id: pins
+        shell: bash
+        run: |
+          echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "bun=$(sed -n 's/^bun *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg=$(jq -r .version crates/media/setup/ffmpeg.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.pins.outputs.bun }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Get FFmpeg (pinned prebuilt)
+        run: bun run crates/media/setup/setup.ts
+
+      - name: Test decoding and build
+        shell: bash
+        run: |
+          export FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-windows-x86_64"
+          export LIBCLANG_PATH="C:/Program Files/LLVM/bin"
+          export PATH="$FFMPEG_DIR/bin:$PATH"
+          # x86-64 PCs that run Windows 10/11 have AVX2.
+          export GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
+          cargo test --release -p opencut-media
+          cargo build --release -p opencut-desktop
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = $env:TAG -replace '^desktop-v', ''
+          $ffmpeg = ".cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path dist/OpenCut/FFmpeg | Out-Null
+          Copy-Item target/release/opencut-desktop.exe dist/OpenCut/OpenCut.exe
+          Copy-Item "$ffmpeg/bin/*.dll" dist/OpenCut/
+          Copy-Item "$ffmpeg/COPYING.LGPLv2.1", "$ffmpeg/LICENSE.md", "$ffmpeg/BUILD.md" dist/OpenCut/FFmpeg/
+          Get-ChildItem dist/OpenCut
+          Compress-Archive -Path dist/OpenCut -DestinationPath "dist/OpenCut-$version-windows-x86_64.zip"
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $version = $env:TAG -replace '^desktop-v', ''
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+            $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $found) {
+              choco install innosetup -y --no-progress | Out-Null
+              $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            }
+            $iscc = $found
+          } else {
+            $iscc = $iscc.Source
+          }
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$PWD\dist\OpenCut" "/DOutputDir=$PWD\dist" apps\desktop\packaging\windows\opencut.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+
+  release:
+    name: Publish release
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        id: publish
+        # GitHub sometimes answers 403 here despite contents: write; the
+        # step below retries with the gh CLI.
+        continue-on-error: true
+        with:
+          tag_name: ${{ env.TAG }}
+          name: OpenCut Desktop ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          files: dist/*
+          body: |
+            OpenCut desktop app, built with GPUI (100% Rust), decoding with FFmpeg.
+
+            **What it does** (the timeline works like CapCut's)
+            - **Projects**: save and open `.opencut` projects, recent projects, autosave with recovery, and
+              relinking media that moved. OpenCut tells you when a new version is out.
+            - **Format**: 16:9, 9:16 (TikTok/Reels/Shorts), 1:1, 4:5, 4:3 or original; clips fit or fill the frame.
+            - **Export window**: resolution up to 4K, frame rate, quality, and the expected file size.
+            - **Snap** and **waveforms** on the timeline.
+            - Import videos and audio; they go to the end of the main track.
+            - Hold and drag on the ruler to move the playhead; Space plays with sound.
+            - Multiple tracks: overlay videos (picture in picture, with size and position) and audio tracks for
+              music and narration; volume per clip, mute per track, all mixed together.
+            - Drag clips to reorder them; drag captions and text to move them; drag the edges of the selected item to trim it.
+            - Split (S) and delete (Backspace).
+            - Transitions on any cut: dissolve, fade to black, wipe, slide.
+            - Text: add titles and labels, type them in the inspector, drag them in the preview.
+            - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove)
+              and change font size, color, bold, italic, background and position together. Import and export `.srt`.
+            - **Auto captions**: speech becomes timed captions in 30 languages (or detected automatically).
+              Listen to all tracks, one track (e.g. only the narration) or the selected clip; only captions in
+              that stretch are replaced. Runs on your computer; download a speech model (82, 264 or 539 MB) once.
+            - **Undo / redo**: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z (or Ctrl+Y).
+            - **Export video**: an MP4 (H.264 + AAC) with transitions, text and captions burned in.
+
+            **Downloads**
+            - macOS 11+ (Apple silicon + Intel): open the `.dmg` and drag OpenCut onto Applications
+            - Windows 10/11 (x64): run `OpenCut-…-setup.exe` (no administrator rights needed);
+              or the portable `.zip`: unzip the whole folder and run `OpenCut.exe`
+
+            These builds are not code-signed yet.
+            - macOS: right-click OpenCut.app → Open the first time, or run
+              `xattr -cr /Applications/OpenCut.app`.
+            - Windows: in the SmartScreen prompt choose "More info" → "Run anyway".
+
+            FFmpeg is included under the LGPL 2.1 (licence and build recipe in the app's FFmpeg folder).
+
+      - name: Retry publishing with the gh CLI
+        if: steps.publish.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "OpenCut desktop app, built with GPUI (100% Rust). See the README for what's new." > notes.md
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber && exit 0
+            else
+              gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+                --title "OpenCut Desktop $TAG" --notes-file notes.md && exit 0
+            fi
+            echo "attempt $attempt failed; retrying in $((attempt * 30)) s"
+            sleep $((attempt * 30))
+          done
+          exit 1

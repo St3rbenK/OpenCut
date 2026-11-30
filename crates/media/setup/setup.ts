@@ -111,6 +111,10 @@ function configureFlags(target: Platform, host: Platform): string[] {
         // Windows' own threads, so the DLLs need nothing but the system.
         "--disable-pthreads",
         "--enable-w32threads",
+        // The system's H.264/AAC encoders (h264_mf), for exporting; the
+        // encoder needs Direct3D 11 to build.
+        "--enable-mediafoundation",
+        "--enable-d3d11va",
       );
       break;
     }
@@ -121,6 +125,8 @@ function configureFlags(target: Platform, host: Platform): string[] {
       // Found through the app's rpath: beside it in development, in the
       // bundle's Frameworks when shipped.
       flags.push("--install-name-dir=@rpath", `--extra-cflags=${machine}`, `--extra-ldflags=${machine}`);
+      // The system's hardware codecs (h264_videotoolbox), for exporting.
+      flags.push("--enable-videotoolbox", "--enable-audiotoolbox");
       if (cross) flags.push("--enable-cross-compile", "--target-os=darwin", `--arch=${target.arch}`);
       break;
     }
@@ -196,7 +202,8 @@ async function main() {
   const target = option("--target") ? parsePlatform(option("--target")!) : host;
   const key = keyOf(target);
   const prebuilt = (manifest.platforms as Record<string, Download | undefined>)[key];
-  const fromSource = process.argv.includes("--from-source") || key !== keyOf(host) || !prebuilt;
+  // A prebuilt is only files, so it serves any target, not just this machine.
+  const fromSource = process.argv.includes("--from-source") || !prebuilt;
 
   // What this build is made of: a different pin or recipe rebuilds it.
   const flags = fromSource ? configureFlags(target, host) : [];
