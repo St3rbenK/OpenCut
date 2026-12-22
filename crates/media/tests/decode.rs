@@ -36,8 +36,8 @@ fn frames_follow_time_forward_and_backward() {
     let mut at = |time: f64| decoder.frame_at(time).unwrap().unwrap();
 
     let first = at(0.5);
-    assert_eq!((first.width, first.height), (80, 44));
-    assert_eq!(first.bgra.len(), 80 * 44 * 4);
+    assert_eq!((first.width, first.height), (80, 46));
+    assert_eq!(first.bgra.len(), 80 * 46 * 4);
     assert_eq!(color(&first), 'r');
     // Playing forward, frame by frame.
     for step in 0..60 {
@@ -99,4 +99,26 @@ fn portrait_recordings_stand_upright() {
     let pixel = |x: usize, y: usize| &frame.bgra[(y * 48 + x) * 4..][..3];
     assert!(pixel(24, 8)[0] > 200, "blue on top");
     assert!(pixel(24, 56)[2] > 200, "red below");
+}
+
+/// 128x96, red left and blue right, with a note to show it mirrored.
+#[test]
+fn mirrored_recordings_are_not_upside_down() {
+    let path = fixture().with_file_name("mirrored.mp4");
+    let video = media::probe(&path).unwrap().video.unwrap();
+    assert_eq!((video.width, video.height), (128, 96));
+    let mut decoder = media::VideoDecoder::open(&path, 64, 48).unwrap();
+    let frame = decoder.frame_at(0.5).unwrap().unwrap();
+    let pixel = |x: usize, y: usize| &frame.bgra[(y * 64 + x) * 4..][..3];
+    assert!(pixel(8, 24)[0] > 200, "blue on the left");
+    assert!(pixel(56, 24)[2] > 200, "red on the right");
+}
+
+/// White at half opacity (QuickTime Animation, 16x16).
+#[test]
+fn see_through_video_is_premultiplied() {
+    let path = fixture().with_file_name("see-through.mov");
+    let mut decoder = media::VideoDecoder::open(&path, 16, 16).unwrap();
+    let frame = decoder.frame_at(0.0).unwrap().unwrap();
+    assert_eq!(frame.bgra[..4], [127, 127, 127, 127]);
 }

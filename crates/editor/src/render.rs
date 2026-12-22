@@ -131,7 +131,12 @@ pub fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<u8> {
         let row = (crop_y + y) * source_row + crop_x * 4;
         let src = &frame.bgra[row..row + w * 4];
         let start = ((top + y) * width as usize + left) * 4;
-        canvas[start..start + w * 4].copy_from_slice(src);
+        let out = &mut canvas[start..start + w * 4];
+        out.copy_from_slice(src);
+        // Premultiplied colors over black are the colors themselves.
+        for pixel in out.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
     }
     canvas
 }
@@ -407,6 +412,12 @@ mod tests {
         let out = layer(4, 2, Some(&frame));
         let px = |x: usize| out[x * 4];
         assert_eq!((px(0), px(1), px(2), px(3)), (0, 9, 9, 0));
+    }
+
+    #[test]
+    fn a_see_through_frame_sits_on_black() {
+        let frame = VideoFrame { width: 2, height: 2, bgra: [127u8; 16].to_vec(), time: 0.0 };
+        assert_eq!(layer(2, 2, Some(&frame)), [127u8, 127, 127, 255].repeat(4));
     }
 
     #[test]

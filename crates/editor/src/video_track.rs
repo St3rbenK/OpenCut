@@ -672,6 +672,7 @@ impl VideoTrack {
 
     /// Moves a video clip's sound to an audio lane, at the same moment and
     /// with the same trim, speed, volume and fades; the clip goes silent.
+    /// The lane is as muted or ducked as the clip's own.
     /// Selects and returns the new sound clip.
     pub fn detach_audio(&mut self, id: ClipId) -> Option<ClipId> {
         if !self.can_detach_audio(id) {
@@ -681,7 +682,8 @@ impl VideoTrack {
             Some((lane, clip)) => Piece::lane(clip, lane),
             None => Piece::main(&self.placed().find(|placed| placed.clip.id == id)?),
         };
-        let lane = self.free_lane(LaneKind::Audio, piece.start, piece.duration);
+        let sounds = self.lane_clip(id).map_or((false, false), |(lane, _)| (lane.muted, lane.duck));
+        let lane = self.free_lane(LaneKind::Audio, piece.start, piece.duration, Some(sounds));
         let sound = self.next_id();
         let clips = &mut self.lanes[lane].clips;
         clips.push(LaneClip {
@@ -724,13 +726,17 @@ impl VideoTrack {
                 let index = under.and_then(|id| self.clip_index(id)).map_or(self.clips.len(), |i| i + 1);
                 let id = self.next_id();
                 self.clips.insert(index, Clip { id, ..clip.clone() });
+                // A transition into the next clip now starts from the copy.
+                if let Some(transition) = under.and_then(|under| self.transitions.remove(&under)) {
+                    self.transitions.insert(id, transition);
+                }
                 self.selected = Some(id);
                 Some(id)
             }
             CopiedClip::Lane(kind, clip) => {
                 self.asset(clip.media)?;
                 let start = time.max(0.0);
-                let lane = self.free_lane(*kind, start, clip.duration);
+                let lane = self.free_lane(*kind, start, clip.duration, None);
                 let id = self.next_id();
                 let clips = &mut self.lanes[lane].clips;
                 clips.push(LaneClip { id, start, ..clip.clone() });
@@ -904,11 +910,12 @@ impl VideoTrack {
     }
 
     /// The first lane of `kind` with room for `duration` at `start`, or a
-    /// new one on top.
-    fn free_lane(&mut self, kind: LaneKind, start: f64, duration: f64) -> usize {
+    /// new one on top. `sounds` asks for a lane this (muted, ducked).
+    fn free_lane(&mut self, kind: LaneKind, start: f64, duration: f64, sounds: Option<(bool, bool)>) -> usize {
         let end = start + duration;
         let free = |lane: &Lane| {
             lane.kind == kind
+                && sounds.is_none_or(|sounds| sounds == (lane.muted, lane.duck))
                 && lane
                     .clips
                     .iter()
@@ -918,11 +925,12 @@ impl VideoTrack {
             return lane;
         }
         let id = self.next_id();
+        let (muted, duck) = sounds.unwrap_or_default();
         self.lanes.push(Lane {
             id,
             kind,
-            muted: false,
-            duck: false,
+            muted,
+            duck,
             clips: Vec::new(),
         });
         self.lanes.len() - 1
@@ -936,7 +944,7 @@ impl VideoTrack {
             return None;
         }
         let start = start.max(0.0);
-        let lane = self.free_lane(kind, start, duration);
+        let lane = self.free_lane(kind, start, duration, None);
         let id = self.next_id();
         let clips = &mut self.lanes[lane].clips;
         clips.push(LaneClip {
@@ -1715,6 +1723,38 @@ mod tests {
         assert_eq!(track.lanes().len(), 2);
         // Media that is gone can't be pasted.
         assert!(VideoTrack::default().paste(&copied, 0.0).is_none());
+    }
+
+    #[test]
+    fn a_copy_takes_over_the_transition() {
+        let (mut track, ..) = track();
+        let first = track.clip_at(0.0).unwrap().clip.id;
+        let fade = Transition { kind: TransitionKind::Dissolve, duration: 0.5 };
+        track.set_transition(first, Some(fade));
+        track.select(Some(first));
+        let copy = track.duplicate_selected().unwrap();
+        assert_eq!(track.transition_after(first), None);
+        assert_eq!(track.transition_after(copy), Some(fade));
+    }
+
+    #[test]
+    fn detached_audio_keeps_off_lanes_that_sound_different() {
+        let mut track = VideoTrack::default();
+        let video = track.add_media("a.mp4".into(), picture(false));
+        let clip = track.append(video).unwrap();
+        let music = track.add_to_lane(LaneKind::Audio, video, 20.0).unwrap();
+        let music = track.lane_clip(music).unwrap().0.id;
+        track.set_lane_duck(music, true);
+        let sound = track.detach_audio(clip).unwrap();
+        let lane = track.lane_clip(sound).unwrap().0;
+        assert!(lane.id != music && !lane.duck && !lane.muted);
+
+        // From a muted overlay, it stays muted.
+        let over = track.add_to_lane(LaneKind::Video, video, 40.0).unwrap();
+        let id = track.lane_clip(over).unwrap().0.id;
+        track.toggle_lane_mute(id);
+        let sound = track.detach_audio(over).unwrap();
+        assert!(track.lane_clip(sound).unwrap().0.muted);
     }
 
     #[test]

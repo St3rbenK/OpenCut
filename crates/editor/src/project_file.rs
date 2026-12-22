@@ -32,6 +32,15 @@ struct ProjectFile {
     texts: CaptionTrack,
 }
 
+/// What says whether this build can read the rest.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Header {
+    format: String,
+    version: u32,
+    app_version: String,
+}
+
 /// A project read from disk.
 pub struct Loaded {
     pub state: EditState,
@@ -90,17 +99,18 @@ pub fn save(path: &Path, state: &EditState, original: Option<&Path>) -> Result<(
 
 pub fn load(path: &Path) -> Result<Loaded, String> {
     let json = std::fs::read_to_string(path).map_err(|error| format!("Could not open: {error}"))?;
-    let file: ProjectFile =
-        serde_json::from_str(&json).map_err(|error| format!("Not an OpenCut project: {error}"))?;
-    if file.format != FORMAT {
+    let unreadable = |error| format!("Not an OpenCut project: {error}");
+    let header: Header = serde_json::from_str(&json).map_err(unreadable)?;
+    if header.format != FORMAT {
         return Err("Not an OpenCut project".into());
     }
-    if file.version > VERSION {
+    if header.version > VERSION {
         return Err(format!(
             "This project was made by a newer OpenCut ({}); update to open it",
-            file.app_version
+            header.app_version
         ));
     }
+    let file: ProjectFile = serde_json::from_str(&json).map_err(unreadable)?;
     let mut video = file.video;
     let folder = path.parent().unwrap_or(Path::new("."));
     // A file not at its old place may have moved along with the project.
@@ -224,6 +234,16 @@ mod tests {
         let path = dir.join("other.opencut");
         std::fs::write(&path, "{\"hello\": 1}").unwrap();
         assert!(load(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_newer_project_asks_for_an_update() {
+        let dir = temp("newer");
+        let path = dir.join("newer.opencut");
+        let json = r#"{"format": "opencut-project", "version": 99, "app_version": "9.0", "video": "changed"}"#;
+        std::fs::write(&path, json).unwrap();
+        assert!(load(&path).err().unwrap().contains("newer OpenCut (9.0)"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

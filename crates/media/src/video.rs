@@ -12,7 +12,7 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     /// Tightly packed BGRA rows, `width * height * 4` bytes. Alpha is
-    /// premultiplied; only photos have any transparency.
+    /// premultiplied.
     pub bgra: Vec<u8>,
     /// Seconds into the file.
     pub time: f64,
@@ -31,8 +31,8 @@ pub struct VideoDecoder {
 
 enum Source {
     Stream(Box<Stream>),
-    /// A photo, and its picture once scaled.
-    Still(ffmpeg::frame::Video, Option<VideoFrame>),
+    /// A photo, dropped once scaled, and its scaled picture.
+    Still(Option<ffmpeg::frame::Video>, Option<VideoFrame>),
 }
 
 /// An open video stream, decoded forward from the last request.
@@ -44,6 +44,8 @@ struct Stream {
     start: f64,
     /// Clockwise quarter turns to show it upright.
     turns: u8,
+    /// Mirrored left to right before turning.
+    mirrored: bool,
     /// Latest decoded frame at or before the last request.
     current: Option<(f64, ffmpeg::frame::Video)>,
     /// A frame decoded past the last request, kept for the next one.
@@ -57,7 +59,7 @@ impl VideoDecoder {
     pub fn open(path: &Path, max_width: u32, max_height: u32) -> Result<Self, Error> {
         init();
         let source = if is_still(path) {
-            Source::Still(still::load(path)?, None)
+            Source::Still(Some(still::load(path)?), None)
         } else {
             Source::Stream(Box::new(Stream::open(path)?))
         };
@@ -90,14 +92,17 @@ impl VideoDecoder {
         let size = |width, height| output_size((width, height), max_size, upscale, cover);
         match &mut self.source {
             Source::Still(picture, scaled) => {
-                if scaled.is_none() {
-                    let size = size(picture.width(), picture.height());
-                    *scaled = Some(convert(&mut self.scaler, picture, size, 0, 0.0)?);
+                if let Some(full) = picture {
+                    let size = size(full.width(), full.height());
+                    *scaled = Some(convert(&mut self.scaler, full, size, 0, false, 0.0)?);
+                    // Full-size photos are big, and this one is done with.
+                    *picture = None;
+                    self.scaler = None;
                 }
                 Ok(scaled.clone())
             }
             Source::Stream(stream) => {
-                let turns = stream.turns;
+                let (turns, mirrored) = (stream.turns, stream.mirrored);
                 let Some((time, frame)) = stream.frame_at(time)? else {
                     return Ok(None);
                 };
@@ -106,7 +111,11 @@ impl VideoDecoder {
                 } else {
                     size(frame.width(), frame.height())
                 };
-                convert(&mut self.scaler, frame, shown, turns, time).map(Some)
+                let mut shown = convert(&mut self.scaler, frame, shown, turns, mirrored, time)?;
+                if has_alpha(frame.format()) {
+                    premultiply(&mut shown.bgra);
+                }
+                Ok(Some(shown))
             }
         }
     }
@@ -122,7 +131,7 @@ impl Stream {
         let index = stream.index();
         let time_base = f64::from(stream.time_base());
         let start = stream_start(&stream);
-        let turns = quarter_turns(&stream);
+        let (turns, mirrored) = quarter_turns(&stream);
         let mut context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
         if let Ok(parallelism) = std::thread::available_parallelism() {
             context.set_threading(ffmpeg::threading::Config {
@@ -138,6 +147,7 @@ impl Stream {
             time_base,
             start,
             turns,
+            mirrored,
             current: None,
             pending: None,
             at_end: false,
@@ -207,18 +217,36 @@ fn output_size(source: (u32, u32), max: (u32, u32), upscale: bool, cover: bool) 
     let (across, down) = (max.0 as f64 / source.0 as f64, max.1 as f64 / source.1 as f64);
     let scale = if cover { across.max(down) } else { across.min(down) };
     let scale = if upscale { scale } else { scale.min(1.0) };
-    (
-        ((source.0 as f64 * scale) as u32).max(2) & !1,
-        ((source.1 as f64 * scale) as u32).max(2) & !1,
-    )
+    // The nearest even size, so a picture that fills `max` isn't cut short.
+    let even = |side: u32| ((side as f64 * scale / 2.0).round() as u32 * 2).max(2);
+    (even(source.0), even(source.1))
 }
 
-/// `frame` as BGRA, `size` big once turned `turns` quarters clockwise.
+fn has_alpha(format: Pixel) -> bool {
+    // SAFETY: descriptors are FFmpeg's own static data.
+    format
+        .descriptor()
+        .is_some_and(|format| unsafe { (*format.as_ptr()).flags } & ffmpeg::ffi::AV_PIX_FMT_FLAG_ALPHA as u64 != 0)
+}
+
+/// Multiplies the colors of BGRA pixels by their alpha.
+fn premultiply(bgra: &mut [u8]) {
+    for pixel in bgra.chunks_exact_mut(4) {
+        let alpha = pixel[3] as u32;
+        for value in &mut pixel[..3] {
+            *value = ((*value as u32 * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
+/// `frame` as BGRA, `size` big once mirrored (if asked) and turned `turns`
+/// quarters clockwise.
 fn convert(
     slot: &mut Option<(scaling::Context, u32, u32)>,
     frame: &ffmpeg::frame::Video,
     size: (u32, u32),
     turns: u8,
+    mirrored: bool,
     time: f64,
 ) -> Result<VideoFrame, Error> {
     let (source_width, source_height) = (frame.width(), frame.height());
@@ -251,15 +279,16 @@ fn convert(
     Ok(VideoFrame {
         width: size.0,
         height: size.1,
-        bgra: turned(bgra, width as usize, height as usize, turns),
+        bgra: turned(bgra, width as usize, height as usize, turns, mirrored),
         time,
     })
 }
 
-/// A `width` x `height` picture turned `turns` quarters clockwise.
-fn turned(bgra: Vec<u8>, width: usize, height: usize, turns: u8) -> Vec<u8> {
+/// A `width` x `height` picture mirrored left to right (if asked), then
+/// turned `turns` quarters clockwise.
+fn turned(bgra: Vec<u8>, width: usize, height: usize, turns: u8, mirrored: bool) -> Vec<u8> {
     let turns = turns % 4;
-    if turns == 0 {
+    if turns == 0 && !mirrored {
         return bgra;
     }
     let (out_width, out_height) = if turns % 2 == 1 { (height, width) } else { (width, height) };
@@ -267,10 +296,12 @@ fn turned(bgra: Vec<u8>, width: usize, height: usize, turns: u8) -> Vec<u8> {
     for y in 0..out_height {
         for x in 0..out_width {
             let (sx, sy) = match turns {
+                0 => (x, y),
                 1 => (y, height - 1 - x),
                 2 => (width - 1 - x, height - 1 - y),
                 _ => (width - 1 - y, x),
             };
+            let sx = if mirrored { width - 1 - sx } else { sx };
             let at = (sy * width + sx) * 4;
             out.extend_from_slice(&bgra[at..at + 4]);
         }
@@ -288,11 +319,32 @@ mod tests {
         // 4 5 6  ->  5 2
         //            6 3
         let picture: Vec<u8> = (1..=6u8).flat_map(|v| [v; 4]).collect();
-        let values = |turns| -> Vec<u8> {
-            turned(picture.clone(), 3, 2, turns).chunks(4).map(|p| p[0]).collect()
+        let values = |turns, mirrored| -> Vec<u8> {
+            turned(picture.clone(), 3, 2, turns, mirrored).chunks(4).map(|p| p[0]).collect()
         };
-        assert_eq!(values(1), [4, 1, 5, 2, 6, 3]);
-        assert_eq!(values(2), [6, 5, 4, 3, 2, 1]);
-        assert_eq!(values(3), [3, 6, 2, 5, 1, 4]);
+        assert_eq!(values(1, false), [4, 1, 5, 2, 6, 3]);
+        assert_eq!(values(2, false), [6, 5, 4, 3, 2, 1]);
+        assert_eq!(values(3, false), [3, 6, 2, 5, 1, 4]);
+        assert_eq!(values(0, true), [3, 2, 1, 6, 5, 4]);
+        assert_eq!(values(1, true), [6, 3, 5, 2, 4, 1]);
+    }
+
+    #[test]
+    fn pictures_reach_the_edges() {
+        assert_eq!(output_size((854, 480), (1920, 1080), true, false), (1920, 1080));
+        assert_eq!(output_size((1170, 2532), (1080, 2336), true, false), (1080, 2336));
+        let (width, height) = output_size((854, 480), (1080, 1920), true, true);
+        assert!(width >= 1080 && height == 1920);
+    }
+
+    #[test]
+    fn a_photo_is_freed_once_scaled() {
+        let path = std::env::temp_dir().join(format!("opencut-still-{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255])).save(&path).unwrap();
+        let mut decoder = VideoDecoder::open(&path, 16, 16).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let first = decoder.frame_at(0.0).unwrap().unwrap();
+        assert!(matches!(decoder.source, Source::Still(None, Some(_))) && decoder.scaler.is_none());
+        assert_eq!(decoder.frame_at(3.0).unwrap().unwrap().bgra, first.bgra);
     }
 }

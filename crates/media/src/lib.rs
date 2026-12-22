@@ -85,7 +85,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
             }
             let rate = stream.avg_frame_rate();
             // Phones record sideways and note how to turn the picture.
-            let (width, height) = match quarter_turns(&stream) % 2 {
+            let (width, height) = match quarter_turns(&stream).0 % 2 {
                 1 => (decoder.height(), decoder.width()),
                 _ => (decoder.width(), decoder.height()),
             };
@@ -148,8 +148,9 @@ fn stream_start(stream: &ffmpeg::format::stream::Stream) -> f64 {
 }
 
 /// Clockwise quarter turns the file asks for when showing the stream
-/// (the display matrix phones write for portrait video).
-fn quarter_turns(stream: &ffmpeg::format::stream::Stream) -> u8 {
+/// (the display matrix phones write for portrait video), and whether to
+/// mirror it left to right before turning.
+fn quarter_turns(stream: &ffmpeg::format::stream::Stream) -> (u8, bool) {
     use ffmpeg::ffi::{AVPacketSideDataType, av_packet_side_data_get};
     // SAFETY: the stream outlives the call, and the matrix is nine i32s,
     // checked by its size.
@@ -161,12 +162,15 @@ fn quarter_turns(stream: &ffmpeg::format::stream::Stream) -> u8 {
             AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
         );
         if data.is_null() || (*data).size < 9 * 4 {
-            return 0;
+            return (0, false);
         }
         std::ptr::read_unaligned((*data).data as *const [i32; 9])
     };
-    let angle = f64::from(matrix[1]).atan2(f64::from(matrix[0])).to_degrees();
-    (angle / 90.0).round().rem_euclid(4.0) as u8
+    let [a, b, _, c, d, ..] = matrix.map(f64::from);
+    let mirrored = a * d < b * c;
+    let (a, b) = if mirrored { (-a, -b) } else { (a, b) };
+    let angle = b.atan2(a).to_degrees();
+    ((angle / 90.0).round().rem_euclid(4.0) as u8, mirrored)
 }
 
 /// Seeks the whole file to the keyframe at or before `seconds`.
