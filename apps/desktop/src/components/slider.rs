@@ -24,13 +24,15 @@ pub(crate) struct SliderRange {
     pub rest: f32,
 }
 
+/// `on_change` gets the value, and whether this begins a change (the mouse
+/// went down) or goes on with one: a drag, or the click before a double-click.
 pub(crate) fn slider(
     id: &'static str,
     value: f32,
     range: SliderRange,
     drag: &SliderDrag,
     window: &mut Window,
-    on_change: impl Fn(f32, &mut App) + 'static,
+    on_change: impl Fn(f32, bool, &mut App) + 'static,
 ) -> impl IntoElement {
     let colors = window.theme().colors;
     let SliderRange { min, max, rest } = range;
@@ -69,10 +71,10 @@ pub(crate) fn slider(
                         }
                         if event.click_count == 2 {
                             drag.set(None);
-                            on_change(rest, cx);
+                            on_change(rest, false, cx);
                         } else {
                             drag.set(Some(id));
-                            on_change(value_at(event.position.x), cx);
+                            on_change(value_at(event.position.x), true, cx);
                         }
                         cx.stop_propagation();
                     }
@@ -84,7 +86,7 @@ pub(crate) fn slider(
                             return;
                         }
                         if event.pressed_button == Some(MouseButton::Left) {
-                            on_change(value_at(event.position.x), cx);
+                            on_change(value_at(event.position.x), false, cx);
                         } else {
                             drag.set(None);
                         }

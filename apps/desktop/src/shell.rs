@@ -128,7 +128,11 @@ impl Shell {
     ) -> Self {
         // Files passed on the command line (or by "Open with" on Windows):
         // a project opens; media are imported.
-        let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
+        let paths: Vec<PathBuf> = std::env::args_os()
+            .skip(1)
+            // The project remembers them, and may be opened from elsewhere.
+            .map(|path| std::path::absolute(&path).unwrap_or(path.into()))
+            .collect();
         let (projects, media): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|path| is_project(path));
         let project = cx.new(|cx| {
@@ -164,9 +168,7 @@ impl Shell {
         .detach();
 
         // Unsaved work from last time (a crash, or closed without saving).
-        if crate::paths::autosave_file().exists() && project.read(cx).file.is_none() {
-            cx.defer_in(window, |this: &mut Self, window, cx| this.offer_recovery(window, cx));
-        }
+        cx.defer_in(window, |this: &mut Self, window, cx| this.offer_recovery(window, cx));
 
         Self {
             browser: cx.new(|cx| Browser::new(project.clone(), cx)),
@@ -182,6 +184,9 @@ impl Shell {
     }
 
     fn offer_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(leftover) = self.project.read(cx).leftover_autosave() else {
+            return;
+        };
         let answer = window.prompt(
             PromptLevel::Info,
             "Recover unsaved changes?",
@@ -190,15 +195,16 @@ impl Shell {
             cx,
         );
         let project = self.project.clone();
-        cx.spawn(async move |_, cx| {
-            let recover = matches!(answer.await, Ok(0));
-            let _ = project.update(cx, |project, cx| {
-                if recover {
-                    project.recover_autosave(cx);
-                } else {
-                    let _ = std::fs::remove_file(crate::paths::autosave_file());
-                }
-            });
+        cx.spawn_in(window, async move |this, cx| match answer.await {
+            Ok(0) => {
+                let _ = project.update(cx, |project, cx| project.recover_autosave(leftover, cx));
+            }
+            // Then the one before it, if several sessions left theirs.
+            Ok(1) if std::fs::remove_file(leftover).is_ok() => {
+                let _ = this.update_in(cx, |this, window, cx| this.offer_recovery(window, cx));
+            }
+            // Closed without an answer: it is offered again next time.
+            _ => {}
         })
         .detach();
     }
@@ -226,16 +232,7 @@ impl Shell {
         let project = self.project.clone();
         cx.spawn(async move |_, cx| match answer.await {
             Ok(0) => {
-                let _ = project.update(cx, |project, cx| {
-                    // Saving to a known file is immediate; a new project
-                    // asks where first, so the next step waits for that.
-                    if project.file.is_some() {
-                        project.save(cx);
-                        then(project, cx);
-                    } else {
-                        project.save_as(cx);
-                    }
-                });
+                let _ = project.update(cx, |project, cx| project.save_then(then, cx));
             }
             Ok(1) => {
                 let _ = project.update(cx, then);
@@ -254,11 +251,20 @@ impl Shell {
                 prompt: Some("Open".into()),
             });
             cx.spawn(async move |project, cx| {
-                if let Ok(Ok(Some(paths))) = paths.await {
-                    if let Some(path) = paths.into_iter().next() {
-                        let _ = project.update(cx, |project, cx| project.open_file(path, cx));
+                let paths = paths.await;
+                let _ = project.update(cx, |project, cx| match paths {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            project.open_file(path, cx);
+                        }
                     }
-                }
+                    Ok(Err(error)) => {
+                        project.status =
+                            Some(format!("No file dialog here ({error}): drop the project on the window instead").into());
+                        cx.notify();
+                    }
+                    _ => {}
+                });
             })
             .detach();
         });

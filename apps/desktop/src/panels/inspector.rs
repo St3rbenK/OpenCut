@@ -281,12 +281,12 @@ impl Inspector {
                     .child(div().text_color(window.theme().colors.muted_foreground).child(name))
                     .child(shown),
             )
-            .child(slider(name, value, range, &self.slider, window, move |value, cx| {
+            .child(slider(name, value, range, &self.slider, window, move |value, begins, cx| {
                 project.update(cx, |project, cx| {
                     // From the clip as it is now, not as last drawn.
                     if let Some(mut look) = project.video.look(clip) {
                         set(&mut look, value);
-                        project.set_look(clip, look, cx);
+                        project.set_look(clip, look, begins, cx);
                     }
                 })
             }))
@@ -299,7 +299,7 @@ impl Inspector {
         Button::new(SharedString::from(format!("look-{name}")), name)
             .size(ButtonSize::Small)
             .variant(if on { ButtonVariant::Default } else { ButtonVariant::Outline })
-            .on_click(move |_, _, cx| project.update(cx, |project, cx| project.set_look(clip, look, cx)))
+            .on_click(move |_, _, cx| project.update(cx, |project, cx| project.set_look(clip, look, true, cx)))
     }
 
     /// Placement and background removal.

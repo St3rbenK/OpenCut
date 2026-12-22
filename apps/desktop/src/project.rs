@@ -1,7 +1,7 @@
 //! The open project: media, the video and caption tracks, and playback.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -27,6 +27,8 @@ pub(crate) enum ImportTarget {
     Audio,
 }
 
+pub(crate) const FILE_IN_USE: &str = "This project uses that file: choose another name";
+
 /// Which captions-like track an item belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextTrack {
@@ -36,8 +38,33 @@ pub(crate) enum TextTrack {
 
 /// What Copy took: a clip, or captions or text items.
 pub(crate) enum Clipboard {
-    Clip(CopiedClip),
+    /// The clip and its media's file: ids alone are reused, by other
+    /// projects and after undoing an import.
+    Clip(CopiedClip, PathBuf),
     Items(TextTrack, Vec<crate::captions::Caption>),
+}
+
+fn copied_media(clip: &mut CopiedClip) -> &mut MediaId {
+    match clip {
+        CopiedClip::Main(clip) => &mut clip.media,
+        CopiedClip::Lane(_, clip) => &mut clip.media,
+    }
+}
+
+/// Whether two paths lead to one file, also through symlinks and (except
+/// on Windows) hard links.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path: &Path| std::fs::metadata(path).ok().map(|file| (file.dev(), file.ino()));
+        id(a).is_some_and(|a| id(b) == Some(a))
+    }
+    #[cfg(not(unix))]
+    a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
 }
 
 /// How long a freeze frame holds, at first.
@@ -122,6 +149,12 @@ pub(crate) struct Project {
     pub export_dialog: bool,
     /// The edit as last saved (or opened), to tell unsaved changes.
     saved: EditState,
+    /// Where this session keeps its unsaved work, once it has written it.
+    /// Any other autosave is someone else's: never overwritten or deleted.
+    autosave: Option<PathBuf>,
+    /// Bumped whenever another project takes this one's place, so work
+    /// started for the old one is dropped.
+    generation: u64,
     /// Media whose files weren't found when the project was opened.
     pub missing: Vec<MediaId>,
     /// A newer release, if there is one.
@@ -167,6 +200,8 @@ impl Project {
                 texts: CaptionTrack::default(),
                 video: VideoTrack::default(),
             },
+            autosave: None,
+            generation: 0,
             missing: Vec::new(),
             update: None,
             model_download: None,
@@ -183,6 +218,11 @@ impl Project {
             .duration()
             .max(self.captions.duration())
             .max(self.texts.duration())
+    }
+
+    /// Tells one opened project from the next.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -505,13 +545,34 @@ impl Project {
     }
 
     pub(crate) fn copy(&mut self, _: &mut Context<Self>) {
+        if let Some(copied) = self.copied() {
+            self.clipboard = Some(copied);
+        }
+    }
+
+    fn copied(&self) -> Option<Clipboard> {
         let items = [TextTrack::Texts, TextTrack::Captions].into_iter().find_map(|which| {
             let items: Vec<_> = self.track(which).selected_captions().cloned().collect();
             (!items.is_empty()).then_some(Clipboard::Items(which, items))
         });
-        if let Some(copied) = items.or_else(|| self.video.copy_selected().map(Clipboard::Clip)) {
-            self.clipboard = Some(copied);
+        items.or_else(|| {
+            let mut clip = self.video.copy_selected()?;
+            let path = self.video.asset(*copied_media(&mut clip))?.path.clone();
+            Some(Clipboard::Clip(clip, path))
+        })
+    }
+
+    /// Points a copied clip at its file in this project. False if the file
+    /// isn't here.
+    fn find_copied_media(&self, clipboard: &mut Clipboard) -> bool {
+        let Clipboard::Clip(clip, path) = clipboard else {
+            return true;
+        };
+        let found = self.video.media().iter().find(|asset| asset.path == *path);
+        if let Some(asset) = found {
+            *copied_media(clip) = asset.id;
         }
+        found.is_some()
     }
 
     pub(crate) fn cut(&mut self, cx: &mut Context<Self>) {
@@ -520,14 +581,19 @@ impl Project {
     }
 
     pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(clipboard) = self.clipboard.take() else {
+        let Some(mut clipboard) = self.clipboard.take() else {
             return;
         };
+        if !self.find_copied_media(&mut clipboard) {
+            self.clipboard = Some(clipboard);
+            self.status = Some("The copied clip's file isn't in this project".into());
+            return cx.notify();
+        }
         self.checkpoint();
         self.clear_selection(cx);
         let at = self.playhead;
         match &clipboard {
-            Clipboard::Clip(clip) => {
+            Clipboard::Clip(clip, _) => {
                 self.video.paste(clip, at);
             }
             Clipboard::Items(which, items) => self.track_mut(*which).paste(items, at),
@@ -565,9 +631,12 @@ impl Project {
         self.clips_changed(cx);
     }
 
-    /// Placement, color or background of a clip: one undo step per drag.
-    pub(crate) fn set_look(&mut self, clip: ClipId, look: Look, cx: &mut Context<Self>) {
-        self.checkpoint_coalesced(format!("look-{clip}"));
+    /// Placement, color or background of a clip. `new_step` starts an undo
+    /// step; the rest of a slider's drag goes without.
+    pub(crate) fn set_look(&mut self, clip: ClipId, look: Look, new_step: bool, cx: &mut Context<Self>) {
+        if new_step {
+            self.checkpoint();
+        }
         self.video.set_look(clip, look);
         cx.notify();
     }
@@ -708,9 +777,13 @@ impl Project {
                 })
                 .collect::<Vec<_>>()
         });
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let results = probing.await;
             let _ = this.update(cx, |project, cx| {
+                if project.generation != generation {
+                    return;
+                }
                 project.checkpoint();
                 let mut imported = 0;
                 let mut failed = Vec::new();
@@ -748,6 +821,11 @@ impl Project {
         .detach();
     }
 
+    /// Whether `id` still means the file at `path`, in the same project.
+    fn is_current(&self, generation: u64, id: MediaId, path: &Path) -> bool {
+        self.generation == generation && self.video.asset(id).is_none_or(|asset| asset.path == path)
+    }
+
     /// The thumbnail and waveform for a media item, made in the background.
     fn load_previews(&mut self, id: MediaId, path: PathBuf, cx: &mut Context<Self>) {
         let Some(asset) = self.video.asset(id) else {
@@ -759,12 +837,18 @@ impl Project {
             self.load_thumbnail(id, path.clone(), duration, cx);
         }
         if has_audio {
-            let reading = cx.background_spawn(async move { media::peaks(&path, PEAKS_PER_SECOND).ok() });
+            let generation = self.generation;
+            let reading = cx.background_spawn({
+                let path = path.clone();
+                async move { media::peaks(&path, PEAKS_PER_SECOND).ok() }
+            });
             cx.spawn(async move |this, cx| {
                 if let Some(peaks) = reading.await {
                     let _ = this.update(cx, |project, cx| {
-                        project.waveforms.insert(id, Arc::new(peaks));
-                        cx.notify();
+                        if project.is_current(generation, id, &path) {
+                            project.waveforms.insert(id, Arc::new(peaks));
+                            cx.notify();
+                        }
                     });
                 }
             })
@@ -773,15 +857,21 @@ impl Project {
     }
 
     fn load_thumbnail(&mut self, id: MediaId, path: PathBuf, duration: f64, cx: &mut Context<Self>) {
-        let decoding = cx.background_spawn(async move {
-            let mut decoder = media::VideoDecoder::open(&path, 320, 180).ok()?;
-            decoder.frame_at((duration / 3.0).min(1.0)).ok().flatten()
+        let generation = self.generation;
+        let decoding = cx.background_spawn({
+            let path = path.clone();
+            async move {
+                let mut decoder = media::VideoDecoder::open(&path, 320, 180).ok()?;
+                decoder.frame_at((duration / 3.0).min(1.0)).ok().flatten()
+            }
         });
         cx.spawn(async move |this, cx| {
             if let Some(frame) = decoding.await {
                 let _ = this.update(cx, |project, cx| {
-                    project.thumbnails.insert(id, to_render_image(frame));
-                    cx.notify();
+                    if project.is_current(generation, id, &path) {
+                        project.thumbnails.insert(id, to_render_image(frame));
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -828,6 +918,7 @@ impl Project {
             None => "OpenCut export.mp4".to_string(),
         };
         let chosen = cx.prompt_for_new_path(&directory, Some(&name));
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let mut path = match chosen.await {
                 Ok(Ok(Some(path))) => path,
@@ -838,13 +929,33 @@ impl Project {
             };
             if path.extension().is_none() {
                 path.set_extension("mp4");
+                path = crate::paths::unused(path);
             }
-            let _ = this.update(cx, |project, cx| project.start_export(path, cx));
+            let _ = this.update(cx, |project, cx| {
+                if project.generation == generation {
+                    project.start_export(path, cx)
+                }
+            });
         })
         .detach();
     }
 
+    fn is_footage(&self, path: &Path) -> bool {
+        // The project as saved counts too: its file still needs those media.
+        let mut media = self.video.media().iter().chain(self.saved.video.media());
+        media.any(|asset| same_file(&asset.path, path))
+    }
+
+    /// Whether writing to `path` would destroy the footage or the project.
+    pub(crate) fn uses_file(&self, path: &Path) -> bool {
+        self.is_footage(path) || self.file.as_ref().is_some_and(|file| same_file(file, path))
+    }
+
     fn start_export(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.uses_file(&path) {
+            self.status = Some(FILE_IN_USE.into());
+            return cx.notify();
+        }
         if self.playing {
             self.pause(cx);
         }
@@ -983,11 +1094,20 @@ impl Project {
         });
         self.status = Some("Preparing automatic captions…".into());
         cx.notify();
+        let generation = self.generation;
 
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv_async().await {
                 let finished = matches!(event, autocaption::Event::Done(_) | autocaption::Event::Failed(_));
                 let _ = this.update(cx, |project, cx| {
+                    if project.generation != generation {
+                        // Cancelled by opening another project.
+                        if finished {
+                            project.autocaption = None;
+                            cx.notify();
+                        }
+                        return;
+                    }
                     let fraction = match &event {
                         autocaption::Event::Downloading(f) => {
                             project.status =
@@ -1139,39 +1259,104 @@ impl Project {
 
     /// Keeps unsaved work in the app data folder; clears it once saved.
     fn autosave(&mut self) {
-        let path = crate::paths::autosave_file();
-        if self.is_dirty() {
-            let _ = crate::project_file::save(&path, &self.snapshot(), self.file.as_deref());
-        } else {
+        if !self.is_dirty() {
+            return self.clear_autosave();
+        }
+        let path = self
+            .autosave
+            .clone()
+            .unwrap_or_else(|| own_autosave_file());
+        if crate::project_file::save(&path, &self.snapshot(), self.file.as_deref()).is_ok() {
+            self.autosave = Some(path);
+        }
+    }
+
+    fn clear_autosave(&mut self) {
+        if let Some(path) = self.autosave.take() {
             let _ = std::fs::remove_file(path);
         }
     }
 
-    pub(crate) fn save_to(&mut self, mut path: PathBuf, cx: &mut Context<Self>) {
+    /// Unsaved work another session left behind, the newest first.
+    pub(crate) fn leftover_autosave(&self) -> Option<PathBuf> {
+        let first = crate::paths::autosave_file();
+        std::fs::read_dir(first.parent()?)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            // "autosave.opencut" (older versions), "autosave 1234.opencut"…
+            .filter(|path| path.extension() == first.extension())
+            .filter(|path| path.file_stem().is_some_and(|stem| stem.to_string_lossy().starts_with("autosave")))
+            .filter(|path| self.autosave.as_ref() != Some(path))
+            .max_by_key(|path| std::fs::metadata(path).and_then(|file| file.modified()).ok())
+    }
+
+    /// Makes a leftover autosave this session's own, under a name that a
+    /// session still running won't write to.
+    fn adopt_autosave(&mut self, leftover: &Path) {
+        self.clear_autosave();
+        let path = own_autosave_file();
+        if std::fs::rename(leftover, &path).is_ok() {
+            self.autosave = Some(path);
+        }
+    }
+
+    /// Saves the project; false (and a status saying why) if it couldn't.
+    fn save_to(&mut self, mut path: PathBuf) -> bool {
         if path.extension().is_none() {
+            // The dialog asked about the name without it.
             path.set_extension(crate::project_file::EXTENSION);
+            path = crate::paths::unused(path);
+        }
+        if self.is_footage(&path) {
+            self.status = Some(FILE_IN_USE.into());
+            return false;
         }
         match crate::project_file::save(&path, &self.snapshot(), None) {
             Ok(()) => {
                 self.saved = self.snapshot();
                 crate::paths::remember_project(&path);
-                let _ = std::fs::remove_file(crate::paths::autosave_file());
+                self.clear_autosave();
                 self.status = Some(format!("Saved {}", path.display()).into());
                 self.file = Some(path);
+                true
             }
-            Err(error) => self.status = Some(error.into()),
+            Err(error) => {
+                self.status = Some(error.into());
+                false
+            }
+        }
+    }
+
+    pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
+        self.save_then(|_, _| {}, cx)
+    }
+
+    /// Saves, asking where for a new project, then runs `then`, but only
+    /// if the save worked.
+    pub(crate) fn save_then(
+        &mut self,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.file.clone() else {
+            return self.save_as_then(then, cx);
+        };
+        if self.save_to(path) {
+            then(self, cx);
         }
         cx.notify();
     }
 
-    pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
-        match self.file.clone() {
-            Some(path) => self.save_to(path, cx),
-            None => self.save_as(cx),
-        }
+    pub(crate) fn save_as(&mut self, cx: &mut Context<Self>) {
+        self.save_as_then(|_, _| {}, cx)
     }
 
-    pub(crate) fn save_as(&mut self, cx: &mut Context<Self>) {
+    fn save_as_then(
+        &mut self,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let directory = self
             .file
             .as_ref()
@@ -1179,10 +1364,27 @@ impl Project {
             .unwrap_or_else(crate::paths::videos_dir);
         let name = format!("{}.{}", self.name(), crate::project_file::EXTENSION);
         let chosen = cx.prompt_for_new_path(&directory, Some(&name));
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(path))) = chosen.await {
-                let _ = this.update(cx, |project, cx| project.save_to(path, cx));
-            }
+            let (path, asked) = match chosen.await {
+                Ok(Ok(Some(path))) => (path, true),
+                // No file dialogs on this desktop: a free name, as for exports.
+                Ok(Err(_)) => (crate::paths::unused(directory.join(name)), false),
+                _ => return,
+            };
+            let _ = this.update(cx, |project, cx| {
+                if project.generation != generation {
+                    project.status = Some("Not saved: another project was opened meanwhile".into());
+                } else if project.save_to(path) {
+                    let saved = project.status.clone();
+                    then(project, cx);
+                    // Nobody chose that name, so keep saying where it went.
+                    if !asked && project.status.is_none() {
+                        project.status = saved;
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1205,12 +1407,12 @@ impl Project {
         cx.notify();
     }
 
-    /// Brings back the autosave: the edit is unsaved again.
-    pub(crate) fn recover_autosave(&mut self, cx: &mut Context<Self>) {
-        let path = crate::paths::autosave_file();
+    /// Brings back a leftover autosave: the edit is unsaved again.
+    pub(crate) fn recover_autosave(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match crate::project_file::load(&path) {
             Ok(loaded) => {
                 self.load(loaded.state, loaded.missing, cx);
+                self.adopt_autosave(&path);
                 self.file = loaded.original;
                 // Compared with the saved file if there is one, else with nothing.
                 self.saved = self
@@ -1245,7 +1447,7 @@ impl Project {
         self.saved = self.snapshot();
         self.file = None;
         self.status = None;
-        let _ = std::fs::remove_file(crate::paths::autosave_file());
+        self.clear_autosave();
         cx.notify();
     }
 
@@ -1253,6 +1455,8 @@ impl Project {
         if self.playing {
             self.pause(cx);
         }
+        self.generation += 1;
+        self.cancel_autocaption(cx);
         self.captions = state.captions;
         self.texts = state.texts;
         self.video = state.video;
@@ -1281,11 +1485,19 @@ impl Project {
             let path = path.clone();
             async move { media::probe(&path) }
         });
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let info = probing.await;
             let _ = this.update(cx, |project, cx| match info {
+                _ if project.generation != generation => {}
                 Ok(info) => {
                     project.checkpoint();
+                    let old = project.video.asset(media).map(|asset| asset.path.clone());
+                    if let Some(Clipboard::Clip(_, copied)) = &mut project.clipboard
+                        && Some(&*copied) == old.as_ref()
+                    {
+                        *copied = path.clone();
+                    }
                     project.video.relink(media, path.clone(), info);
                     project.missing.retain(|id| *id != media);
                     project.load_previews(media, path, cx);
@@ -1299,5 +1511,129 @@ impl Project {
             });
         })
         .detach();
+    }
+}
+
+/// A free autosave name no other running window can pick.
+fn own_autosave_file() -> PathBuf {
+    let name = format!("autosave {}.{}", std::process::id(), crate::project_file::EXTENSION);
+    crate::paths::unused(crate::paths::autosave_file().with_file_name(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("opencut-desktop-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn info() -> media::MediaInfo {
+        media::MediaInfo {
+            duration: 60.0,
+            video: Some(media::VideoInfo { width: 160, height: 90, frame_rate: 30.0 }),
+            has_audio: true,
+            still: false,
+        }
+    }
+
+    fn with_clip(path: impl Into<PathBuf>) -> Project {
+        let mut project = Project::new();
+        let media = project.video.add_media(path.into(), info());
+        let clip = project.video.append(media);
+        project.video.select(clip);
+        project
+    }
+
+    #[test]
+    fn a_projects_own_files_are_not_overwritten() {
+        let dir = temp("own-files");
+        let footage = dir.join("holiday.mp4");
+        std::fs::write(&footage, "footage").unwrap();
+        let mut project = with_clip(&footage);
+        project.file = Some(dir.join("holiday.opencut"));
+
+        assert!(project.uses_file(&footage));
+        assert!(project.uses_file(&dir.join("holiday.opencut")));
+        assert!(project.uses_file(&dir.join("../").join(dir.file_name().unwrap()).join("holiday.mp4")));
+        assert!(!project.uses_file(&dir.join("new.mp4")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&footage, dir.join("symlink.mp4")).unwrap();
+            std::fs::hard_link(&footage, dir.join("hardlink.mp4")).unwrap();
+            assert!(project.uses_file(&dir.join("symlink.mp4")));
+            assert!(project.uses_file(&dir.join("hardlink.mp4")));
+        }
+        // Nor by saving the project over them.
+        assert!(!project.save_to(footage.clone()));
+        assert_eq!(std::fs::read_to_string(&footage).unwrap(), "footage");
+        // An undone import is still in the saved project.
+        project.saved = project.snapshot();
+        project.video = VideoTrack::default();
+        assert!(project.uses_file(&footage));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // One test for all of this: the app data folder is set once per process.
+    #[test]
+    fn autosaves_are_left_to_the_session_that_wrote_them() {
+        let dir = temp("autosave");
+        crate::paths::set_app_data_dir(dir.clone());
+        let leftover = crate::paths::autosave_file();
+        crate::project_file::save(&leftover, &with_clip("lost.mp4").snapshot(), None).unwrap();
+        let lost = std::fs::read(&leftover).unwrap();
+        let untouched = || std::fs::read(&leftover).is_ok_and(|now| now == lost);
+
+        // Neither a clean project nor a changed one touches it.
+        let mut project = Project::new();
+        project.autosave();
+        assert!(untouched());
+        let media = project.video.add_media("new.mp4".into(), info());
+        project.video.append(media);
+        project.autosave();
+        let own = project.autosave.clone().unwrap();
+        assert!(own != leftover && own.exists() && untouched());
+        assert_eq!(project.leftover_autosave(), Some(leftover.clone()));
+
+        // A save that fails says so, and keeps the changes and their autosave.
+        std::fs::write(dir.join("blocked"), "").unwrap();
+        assert!(!project.save_to(dir.join("blocked/edit.opencut")));
+        assert!(project.is_dirty() && project.file.is_none() && own.exists());
+        // One that works clears only this session's autosave.
+        assert!(project.save_to(dir.join("edit")));
+        assert_eq!(project.file, Some(dir.join("edit.opencut")));
+        assert!(!project.is_dirty() && !own.exists() && untouched());
+
+        // Recovered, it belongs to this session.
+        project.adopt_autosave(&leftover);
+        assert!(!leftover.exists());
+        assert_eq!(project.leftover_autosave(), None);
+        assert_eq!(std::fs::read(project.autosave.clone().unwrap()).unwrap(), lost);
+        project.autosave();
+        assert!(project.autosave.is_none() && !own.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_copied_clip_follows_its_file_not_its_id() {
+        let first = with_clip("interview.mp4");
+        let mut copied = first.copied().unwrap();
+
+        // Another project, or another import after an undo: same id.
+        let other = with_clip("intro.mp4");
+        assert_eq!(other.video.media()[0].id, first.video.media()[0].id);
+        assert!(!other.find_copied_media(&mut copied));
+
+        // The same file under another id.
+        let mut both = with_clip("intro.mp4");
+        let id = both.video.add_media("interview.mp4".into(), info());
+        assert!(both.find_copied_media(&mut copied));
+        let Clipboard::Clip(clip, _) = &mut copied else {
+            panic!("a clip was copied");
+        };
+        assert_eq!(*copied_media(clip), id);
     }
 }
