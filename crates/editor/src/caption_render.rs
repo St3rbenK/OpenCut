@@ -702,7 +702,7 @@ impl Entry {
         let t = time.map(|time| ((time - caption.start) as f32, (caption.end - caption.start) as f32));
         let reduced = self.layout.reduced;
         let pose = t.map(|(t, length)| {
-            style.animation.pose(t, length, self.layout.em / reduced, height as f32)
+            style.animation.pose(t, caption.phase as f32, length, self.layout.em / reduced, height as f32)
         });
         let pose = pose.unwrap_or(Pose { dx: 0.0, dy: 0.0, scale: 1.0, opacity: 1.0, blur: 0.0 });
         if pose.opacity * style.opacity <= 0.0 {
@@ -763,6 +763,7 @@ impl Entry {
             .map(|(index, piece)| {
                 let mut pose = style.animation.piece_pose(
                     t,
+                    caption.phase as f32,
                     length,
                     self.layout.em,
                     (piece.word, self.layout.words.len()),
@@ -977,7 +978,7 @@ mod tests {
             return; // No system font to draw with on this machine.
         }
         let mut track = CaptionTrack::default();
-        track.replace_all(vec![(0.0, 1.0, "Hello".into())]);
+        track.replace_all(vec![(0.0, 1.0, "Hello".to_string())]);
         let caption = &mut track.captions().to_vec()[0];
         caption.style = CaptionStyle {
             color: 0xFF0000,

@@ -375,6 +375,32 @@ pub struct Caption {
     /// A shape instead of plain text; any text is written inside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<Shape>,
+    /// Seconds its loop had been running where it starts: a split's second
+    /// part goes on from the first.
+    #[serde(default)]
+    pub phase: f64,
+}
+
+/// What a new caption says and, when known, when each word is said.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CueText {
+    pub text: String,
+    /// One per word, from the start of the caption, or empty.
+    pub words: Vec<WordTiming>,
+}
+
+impl From<String> for CueText {
+    fn from(text: String) -> Self {
+        Self { text, words: Vec::new() }
+    }
+}
+
+impl std::ops::Deref for CueText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
 }
 
 impl Caption {
@@ -539,6 +565,7 @@ impl CaptionTrack {
             anchor: None,
             words: Vec::new(),
             shape: None,
+            phase: 0.0,
         });
         self.sort();
         id
@@ -629,7 +656,13 @@ impl CaptionTrack {
         }
         let at = time - item.start;
         let times = item.word_times();
-        let mut second = Caption { id: self.next_id, start: time, ..item.clone() };
+        if item.anchor.is_some() && item.style.highlight != Highlight::None {
+            // Shown on both sides, the words go on where they were instead
+            // of being spread over each part anew.
+            item.words = times.clone();
+        }
+        let phase = item.phase + at;
+        let mut second = Caption { id: self.next_id, start: time, phase, ..item.clone() };
         item.end = time;
         if item.anchor.is_none() && times.len() > 1 {
             let said = times.iter().filter(|word| (word.start + word.end) / 2.0 <= at).count();
@@ -809,23 +842,27 @@ impl CaptionTrack {
 
     /// Replaces the captions that overlap `start..end` with `cues`, keeping
     /// the rest: transcribing one clip doesn't wipe the others' captions.
-    pub fn replace_range(&mut self, start: f64, end: f64, cues: Vec<(f64, f64, String)>) {
+    pub fn replace_range(&mut self, start: f64, end: f64, cues: Vec<(f64, f64, impl Into<CueText>)>) {
         self.captions
             .retain(|caption| caption.end <= start || caption.start >= end);
         self.selected.clear();
         self.anchor = None;
-        for (cue_start, cue_end, text) in cues {
-            self.push(cue_start, cue_end, text, CaptionStyle::default());
+        self.push_cues(cues);
+    }
+
+    fn push_cues(&mut self, cues: Vec<(f64, f64, impl Into<CueText>)>) {
+        for (start, end, cue) in cues {
+            let CueText { text, words } = cue.into();
+            let id = self.push(start, end, text, CaptionStyle::default());
+            self.set_words(id, words);
         }
     }
 
-    pub fn replace_all(&mut self, cues: Vec<(f64, f64, String)>) {
+    pub fn replace_all(&mut self, cues: Vec<(f64, f64, impl Into<CueText>)>) {
         self.captions.clear();
         self.selected.clear();
         self.anchor = None;
-        for (start, end, text) in cues {
-            self.push(start, end, text, CaptionStyle::default());
-        }
+        self.push_cues(cues);
     }
 
     pub fn is_selected(&self, id: CaptionId) -> bool {
@@ -1177,7 +1214,7 @@ mod tests {
     #[test]
     fn replacing_a_range_keeps_the_rest() {
         let mut track = CaptionTrack::demo(); // 0, 2.5, 5, 7.5, ...
-        track.replace_range(2.4, 5.1, vec![(3.0, 4.0, "new".into())]);
+        track.replace_range(2.4, 5.1, vec![(3.0, 4.0, "new".to_string())]);
         let texts: Vec<_> = track.captions().iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts[0], "Welcome to OpenCut.");
         assert_eq!(texts[1], "new");
@@ -1234,7 +1271,7 @@ mod tests {
     #[test]
     fn splitting_shares_the_words_and_merging_brings_them_back() {
         let mut track = CaptionTrack::default();
-        track.replace_all(vec![(10.0, 14.0, "one two\nthree four".into())]);
+        track.replace_all(vec![(10.0, 14.0, "one two\nthree four".to_string())]);
         let times: Vec<WordTiming> =
             (0..4).map(|n| WordTiming { start: n as f64, end: n as f64 + 1.0 }).collect();
         track.set_words(0, times.clone());
@@ -1269,9 +1306,37 @@ mod tests {
     }
 
     #[test]
+    fn a_split_text_goes_on_moving_and_speaking() {
+        let mut track = CaptionTrack::default();
+        let style = CaptionStyle { highlight: Highlight::Word, ..CaptionStyle::default() };
+        let id = track.add_text(0.0, 4.0, "one two three four".into(), style, (0.5, 0.5));
+        let before = track.get(id).unwrap().clone();
+        let second = track.split(id, 1.0).unwrap();
+        let third = track.split(second, 3.0).unwrap();
+        assert_eq!([id, second, third].map(|id| track.get(id).unwrap().phase), [0.0, 1.0, 3.0]);
+        for time in [0.1, 0.9, 1.1, 2.0, 2.9, 3.1, 3.9] {
+            let item = track.active_at(time).next().unwrap();
+            let word = |item: &Caption| item.word_at(time - item.start).map(|(word, _)| word);
+            assert_eq!(word(item), word(&before), "at {time}");
+        }
+    }
+
+    #[test]
+    fn cues_bring_their_word_timings() {
+        let mut track = CaptionTrack::default();
+        let words = vec![WordTiming { start: 0.0, end: 0.2 }, WordTiming { start: 1.0, end: 1.5 }];
+        let cue = |text: &str| CueText { text: text.to_string(), words: words.clone() };
+        track.replace_all(vec![(2.0, 4.0, cue("hello there")), (4.0, 5.0, cue("miscounted"))]);
+        assert_eq!(track.captions()[0].words, words);
+        assert!(track.captions()[1].words.is_empty());
+        track.replace_range(4.0, 6.0, vec![(4.5, 6.0, cue("once more"))]);
+        assert_eq!((track.captions().len(), &track.captions()[1].words), (2, &words));
+    }
+
+    #[test]
     fn find_and_replace_on_the_whole_track() {
         let mut track = CaptionTrack::default();
-        track.replace_all(vec![(0.0, 1.0, "Olá ÁGUA água".into()), (1.0, 2.0, "nada".into())]);
+        track.replace_all(vec![(0.0, 1.0, "Olá ÁGUA água".to_string()), (1.0, 2.0, "nada".to_string())]);
         assert_eq!(track.find_text("água", false), [0]);
         assert_eq!(track.clone().replace_text("água", "x", true), 1);
         assert_eq!(track.replace_text("água", "mar", false), 2);
@@ -1282,7 +1347,7 @@ mod tests {
     #[test]
     fn unknown_word_times_spread_by_length() {
         let mut track = CaptionTrack::default();
-        track.replace_all(vec![(5.0, 6.0, "a longer".into())]);
+        track.replace_all(vec![(5.0, 6.0, "a longer".to_string())]);
         let caption = &track.captions()[0];
         let times = caption.word_times();
         assert!(times[0].end < 0.3 && (times[1].end - 1.0).abs() < 1e-9);
@@ -1318,7 +1383,7 @@ mod tests {
     #[test]
     fn trimming_a_cue_with_no_length() {
         let mut track = CaptionTrack::default();
-        track.replace_all(vec![(0.0, 0.0, "flash".into())]);
+        track.replace_all(vec![(0.0, 0.0, "flash".to_string())]);
         track.trim(0, Edge::Start, 1.0);
         assert_eq!(track.get(0).unwrap().start, 0.0);
         track.trim(0, Edge::End, 1.0);

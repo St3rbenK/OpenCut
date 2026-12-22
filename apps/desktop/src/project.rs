@@ -11,20 +11,40 @@ use gpui::{AppContext, Context, RenderImage, SharedString};
 use crate::audio::AudioPlayer;
 use crate::autocaption::{self, Language, Quality};
 use crate::captions::{CaptionId, CaptionStyle, CaptionTrack, Edge, SelectMode};
-use crate::export::{ExportEvent, ExportJob};
 use crate::history::{EditState, History};
 use crate::frames::to_render_image;
 use crate::look::Look;
 use crate::video_track::{
-    CaptionSource, ClipId, CopiedClip, DEFAULT_TRANSITION, LaneId, LaneKind, MediaId, Transition, TransitionKind,
+    CaptionSource, ClipId, DEFAULT_TRANSITION, LaneId, LaneKind, MediaId, TrackId, Transition, TransitionKind,
     VideoTrack,
 };
 
+mod clips;
+mod exporting;
+mod library;
+mod motion;
+mod recording;
+mod selection;
+mod sound;
+mod texts;
+mod ui;
+
+pub(crate) use clips::DropPlace;
+pub(crate) use recording::VoiceOver;
+pub(crate) use selection::Marquee;
+pub(crate) use ui::{BrowserTab, InspectorTab, MAX_TIMELINE_ZOOM, PreviewTool, UiState};
+
+use selection::Clipboard;
+
 /// Where imported videos go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ImportTarget {
     Main,
     Audio,
+    /// Only to the media library.
+    Library,
+    /// Dropped on the timeline: the first one starts at this time.
+    At(DropPlace, f64),
 }
 
 pub(crate) const FILE_IN_USE: &str = "This project uses that file: choose another name";
@@ -34,21 +54,6 @@ pub(crate) const FILE_IN_USE: &str = "This project uses that file: choose anothe
 pub(crate) enum TextTrack {
     Captions,
     Texts,
-}
-
-/// What Copy took: a clip, or captions or text items.
-pub(crate) enum Clipboard {
-    /// The clip and its media's file: ids alone are reused, by other
-    /// projects and after undoing an import.
-    Clip(CopiedClip, PathBuf),
-    Items(TextTrack, Vec<crate::captions::Caption>),
-}
-
-fn copied_media(clip: &mut CopiedClip) -> &mut MediaId {
-    match clip {
-        CopiedClip::Main(clip) => &mut clip.media,
-        CopiedClip::Lane(_, clip) => &mut clip.media,
-    }
 }
 
 /// Whether two paths lead to one file, also through symlinks and (except
@@ -79,16 +84,6 @@ pub(crate) enum TextPreset {
 }
 
 impl TextPreset {
-    pub(crate) const ALL: [Self; 3] = [Self::Plain, Self::Title, Self::Label];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Plain => "Default text",
-            Self::Title => "Title",
-            Self::Label => "Label",
-        }
-    }
-
     fn style(self) -> (CaptionStyle, &'static str, (f32, f32)) {
         let base = CaptionStyle {
             background: false,
@@ -134,17 +129,38 @@ pub(crate) struct Project {
     pub thumbnails: HashMap<MediaId, Arc<RenderImage>>,
     /// Sound outlines for drawing waveforms, `PEAKS_PER_SECOND` per second.
     pub waveforms: HashMap<MediaId, Arc<Vec<f32>>>,
+    /// The file each media item's pictures and sound outline were asked
+    /// for: undo can give an id another file.
+    previewed: HashMap<MediaId, PathBuf>,
+    filmstrips: library::Filmstrips,
     pub status: Option<SharedString>,
     /// Bumped on every play and pause, so a stale playback loop stops.
     playback: u64,
     playing: bool,
+    /// Timeline seconds per second while playing; negative goes back.
+    rate: f64,
+    /// How loud the left and right are right now, 0 to 1.
+    pub levels: (f32, f32),
     audio: AudioPlayer,
+    /// Bumped on every change of sound, so only the last of a drag restarts
+    /// the playback.
+    replays: u64,
     export: Option<ExportProgress>,
     autocaption: Option<ExportProgress>,
     /// The project file, once saved or opened.
     pub file: Option<PathBuf>,
     /// Resolution, frame rate and quality for the next export.
     pub export_options: crate::export::ExportOptions,
+    /// The kind of file, and what else only some kinds have. Its range is
+    /// filled in on export.
+    pub export_output: crate::export::OutputOptions,
+    /// Export only between the marks, when there are any.
+    pub export_marks: bool,
+    /// The kinds of file this computer can write; empty until known.
+    pub export_formats: Vec<crate::export::ExportFormat>,
+    /// The stretch marked with I and O.
+    pub mark_in: Option<f64>,
+    pub mark_out: Option<f64>,
     /// The export window is open.
     pub export_dialog: bool,
     /// The edit as last saved (or opened), to tell unsaved changes.
@@ -169,6 +185,22 @@ pub(crate) struct Project {
     clipboard: Option<Clipboard>,
     /// The last video exported, to show it in its folder.
     pub exported: Option<PathBuf>,
+    /// What the panels share: tabs, tools, zoom, snapping.
+    pub ui: UiState,
+    /// What was selected before a rectangle was dragged.
+    marquee: selection::Selected,
+    /// The rhythm found in media, in seconds into the file.
+    beats: HashMap<MediaId, sound::Beats>,
+    /// Clips whose loudness is being measured.
+    measuring: Vec<ClipId>,
+    recording: Option<recording::Recording>,
+    /// The microphones found; see `find_microphones`.
+    pub microphones: Vec<String>,
+    /// The one to record from, or the system's default.
+    pub microphone: Option<String>,
+    /// Keep the timeline silent while recording, for those without
+    /// headphones.
+    pub record_muted: bool,
 }
 
 pub(crate) struct ExportProgress {
@@ -186,14 +218,24 @@ impl Project {
             playhead: 0.0,
             thumbnails: HashMap::new(),
             waveforms: HashMap::new(),
+            previewed: HashMap::new(),
+            filmstrips: Default::default(),
             status: None,
             playback: 0,
             playing: false,
+            rate: 1.0,
+            levels: (0.0, 0.0),
             audio: AudioPlayer::new(),
+            replays: 0,
             export: None,
             autocaption: None,
             file: None,
             export_options: crate::export::ExportOptions::default(),
+            export_output: Default::default(),
+            export_marks: true,
+            export_formats: Vec::new(),
+            mark_in: None,
+            mark_out: None,
             export_dialog: false,
             saved: EditState {
                 captions: CaptionTrack::default(),
@@ -210,6 +252,14 @@ impl Project {
             history: History::default(),
             clipboard: None,
             exported: None,
+            ui: UiState::default(),
+            marquee: Default::default(),
+            beats: HashMap::new(),
+            measuring: Vec::new(),
+            recording: None,
+            microphones: Vec::new(),
+            microphone: None,
+            record_muted: true,
         }
     }
 
@@ -229,16 +279,41 @@ impl Project {
         self.playing
     }
 
+    /// While recording a voice-over the playhead goes on by itself.
     pub(crate) fn seek(&mut self, time: f64, cx: &mut Context<Self>) {
-        self.playhead = time.clamp(0.0, self.duration());
-        if self.playing {
-            self.play(cx);
+        if self.recording.is_some() {
+            return;
         }
+        self.playhead = time.clamp(0.0, self.duration());
+        self.replay(cx);
         cx.notify();
     }
 
-    pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
+    /// Moves the playhead by whole frames, stopping playback.
+    pub(crate) fn step_frames(&mut self, frames: i32, cx: &mut Context<Self>) {
+        // The voice-over goes along with the playback.
+        if self.recording.is_some() {
+            return;
+        }
         if self.playing {
+            self.pause(cx);
+        }
+        self.seek(frame_step(self.playhead, self.frame_rate(), frames), cx);
+    }
+
+    pub(crate) fn nearest_frame(&self, time: f64) -> f64 {
+        frame_step(time, self.frame_rate(), 0)
+    }
+
+    /// Frames per second of the timeline; never zero.
+    pub(crate) fn frame_rate(&self) -> f64 {
+        self.video.frame_rate().max(1.0)
+    }
+
+    pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            self.stop_recording(cx);
+        } else if self.playing {
             self.pause(cx);
         } else {
             self.play(cx);
@@ -248,23 +323,83 @@ impl Project {
     pub(crate) fn pause(&mut self, cx: &mut Context<Self>) {
         self.playing = false;
         self.playback += 1;
+        self.levels = (0.0, 0.0);
         self.audio.stop();
         cx.notify();
     }
 
+    /// K: pauses, and ends a voice-over.
+    pub(crate) fn pause_or_stop(&mut self, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            self.stop_recording(cx);
+        } else if self.playing {
+            self.pause(cx);
+        }
+    }
+
     pub(crate) fn play(&mut self, cx: &mut Context<Self>) {
-        let duration = self.duration();
-        if duration <= 0.0 {
+        self.rate = 1.0;
+        self.start_playback(cx);
+    }
+
+    /// J and L: plays back or forward, faster each time.
+    pub(crate) fn shuttle(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
             return;
         }
-        if self.playhead >= duration - 0.01 {
-            self.playhead = 0.0;
+        self.rate = shuttle_rate(self.playing.then_some(self.rate), forward);
+        self.start_playback(cx);
+    }
+
+    /// Picks up a change while playing.
+    fn replay(&mut self, cx: &mut Context<Self>) {
+        if self.playing {
+            self.start_playback(cx);
+        }
+    }
+
+    /// `replay` once a slider rests for a moment.
+    fn replay_soon(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if !self.playing {
+            return;
+        }
+        self.replays += 1;
+        let change = self.replays;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            let _ = this.update(cx, |project, cx| {
+                if project.replays == change {
+                    project.replay(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_playback(&mut self, cx: &mut Context<Self>) {
+        let duration = self.duration();
+        // A voice-over may go on past the end of the timeline.
+        if self.recording.is_none() {
+            if duration <= 0.0 {
+                return;
+            }
+            if self.rate > 0.0 && self.playhead >= duration - 0.01 {
+                self.playhead = 0.0;
+            } else if self.rate < 0.0 && self.playhead <= 0.01 {
+                self.playhead = duration;
+            }
         }
         self.playing = true;
         self.playback += 1;
         let generation = self.playback;
-        let origin = self.playhead;
-        self.audio.play(self.video.audio_plan(origin));
+        let (origin, rate) = (self.playhead, self.rate);
+        let silent = self.recording.is_some() && self.record_muted;
+        if rate == 1.0 && !silent {
+            self.audio.play(self.video.audio_plan(origin));
+        } else {
+            self.audio.stop();
+        }
         let started = Instant::now();
 
         cx.spawn(async move |this, cx| {
@@ -276,13 +411,15 @@ impl Project {
                     if project.playback != generation {
                         return false;
                     }
-                    let time = origin + started.elapsed().as_secs_f64();
-                    if time >= project.duration() {
-                        project.playhead = project.duration();
+                    let time = origin + started.elapsed().as_secs_f64() * rate;
+                    let end = project.duration();
+                    if project.recording.is_none() && (time >= end || time <= 0.0) {
+                        project.playhead = time.clamp(0.0, end);
                         project.pause(cx);
                         return false;
                     }
                     project.playhead = time;
+                    project.levels = project.audio.levels();
                     cx.notify();
                     true
                 });
@@ -356,17 +493,82 @@ impl Project {
         self.captions = state.captions;
         self.texts = state.texts;
         self.video = state.video;
-        if self
-            .selected_transition
-            .is_some_and(|clip| self.video.transition_after(clip).is_none())
-        {
+        for (id, path) in self.changed_files() {
+            self.missing.retain(|missing| *missing != id);
+            if path.exists() {
+                self.load_previews(id, path, cx);
+            } else {
+                release(self.forget_previews(id), cx);
+                self.previewed.insert(id, path);
+                self.missing.push(id);
+            }
+        }
+        self.edited(cx);
+    }
+
+    /// Media whose file isn't the one its pictures were made from.
+    fn changed_files(&self) -> Vec<(MediaId, PathBuf)> {
+        let changed = self.video.media().iter().filter(|asset| self.previewed.get(&asset.id) != Some(&asset.path));
+        changed.map(|asset| (asset.id, asset.path.clone())).collect()
+    }
+
+    /// Drops all that was read from the file of a media item, and gives its
+    /// pictures back for `release`.
+    fn forget_previews(&mut self, id: MediaId) -> Vec<Arc<RenderImage>> {
+        self.previewed.remove(&id);
+        self.waveforms.remove(&id);
+        if let Some(beats) = self.beats.remove(&id) {
+            beats.cancel.store(true, Ordering::SeqCst);
+        }
+        let mut pictures = self.filmstrips.forget(id);
+        pictures.extend(self.thumbnails.remove(&id));
+        pictures
+    }
+
+    /// Playback, playhead and what is selected, after the timeline changed.
+    fn edited(&mut self, cx: &mut Context<Self>) {
+        if self.selected_transition.is_some_and(|clip| self.video.transition_after(clip).is_none()) {
             self.selected_transition = None;
         }
-        self.playhead = self.playhead.min(self.duration());
-        if self.playing {
-            self.play(cx);
+        self.drop_lost_keyframe();
+        if self.recording.is_none() {
+            self.playhead = self.playhead.min(self.duration());
         }
+        self.replay(cx);
         cx.notify();
+    }
+
+    /// The keyframe picked on the timeline may be gone: Delete then means
+    /// the clip again.
+    fn drop_lost_keyframe(&mut self) {
+        let lost = |(clip, at): (ClipId, f64)| {
+            !crate::keyframes::Property::ALL.into_iter().any(|property| self.video.has_keyframe_at(clip, property, at))
+        };
+        if self.ui.keyframe.is_some_and(lost) {
+            self.ui.keyframe = None;
+        }
+    }
+
+    /// One undo step that may change anything on the timeline.
+    fn edit<R>(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Self) -> R) -> R {
+        self.checkpoint();
+        let result = change(self);
+        self.edited(cx);
+        result
+    }
+
+    fn say(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.status = Some(status.into());
+        cx.notify();
+    }
+
+    /// Whether a clip can't be changed because its track is locked; says so.
+    fn is_blocked(&mut self, clip: ClipId, cx: &mut Context<Self>) -> bool {
+        let locked = self.video.is_locked(clip);
+        if locked {
+            self.say("That track is locked: unlock it to change its clips", cx);
+        }
+        locked
     }
 
     pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
@@ -374,6 +576,7 @@ impl Project {
         self.texts.clear_selection();
         self.video.select(None);
         self.selected_transition = None;
+        self.ui.keyframe = None;
         cx.notify();
     }
 
@@ -384,42 +587,13 @@ impl Project {
         }
     }
 
-    /// Selects a caption or text item, keeping a multiple selection when the
-    /// clicked item is already in it (so it can be dragged together).
-    pub(crate) fn select_item(
-        &mut self,
-        track: TextTrack,
-        id: CaptionId,
-        mode: SelectMode,
-        cx: &mut Context<Self>,
-    ) -> Option<f64> {
-        let other = match track {
-            TextTrack::Captions => TextTrack::Texts,
-            TextTrack::Texts => TextTrack::Captions,
-        };
-        self.track_mut(other).clear_selection();
-        self.video.select(None);
-        self.selected_transition = None;
-        let keep = mode == SelectMode::Replace && self.track(track).is_selected(id);
-        let start = if keep {
-            self.track(track).get(id).map(|item| item.start)
-        } else {
-            self.track_mut(track).select(id, mode)
-        };
-        cx.notify();
-        start
-    }
-
-    pub(crate) fn select_clip(&mut self, clip: ClipId, cx: &mut Context<Self>) {
-        self.clear_selection(cx);
-        self.video.select(Some(clip));
-        cx.notify();
-    }
-
     /// Selects the cut after `clip`, adding a dissolve if it has none yet.
     pub(crate) fn select_transition(&mut self, clip: ClipId, cx: &mut Context<Self>) {
         self.clear_selection(cx);
         if self.video.transition_after(clip).is_none() {
+            if self.is_blocked(clip, cx) {
+                return;
+            }
             self.checkpoint();
             self.video.set_transition(
                 clip,
@@ -435,13 +609,8 @@ impl Project {
 
     pub(crate) fn set_transition(&mut self, transition: Option<Transition>, cx: &mut Context<Self>) {
         if let Some(clip) = self.selected_transition {
-            self.checkpoint();
-            self.video.set_transition(clip, transition);
-            if transition.is_none() {
-                self.selected_transition = None;
-            }
+            self.edit(cx, |project| project.video.set_transition(clip, transition));
         }
-        cx.notify();
     }
 
     /// Replaces every caption (an imported .srt, or generated captions).
@@ -477,19 +646,6 @@ impl Project {
         cx.notify();
     }
 
-    /// Applies a style change to the selected captions or text items.
-    pub(crate) fn apply_style(&mut self, change: crate::captions::StyleChange, cx: &mut Context<Self>) {
-        self.checkpoint();
-        self.captions.apply_style(change);
-        self.texts.apply_style(change);
-        cx.notify();
-    }
-
-    pub(crate) fn move_items(&mut self, track: TextTrack, delta: f64, cx: &mut Context<Self>) {
-        self.track_mut(track).move_selected(delta);
-        cx.notify();
-    }
-
     pub(crate) fn trim_item(&mut self, track: TextTrack, id: CaptionId, edge: Edge, delta: f64, cx: &mut Context<Self>) {
         self.track_mut(track).trim(id, edge, delta);
         cx.notify();
@@ -501,122 +657,19 @@ impl Project {
         cx.notify();
     }
 
-    pub(crate) fn move_clip(&mut self, clip: ClipId, index: usize, cx: &mut Context<Self>) {
-        self.checkpoint();
-        self.video.move_clip(clip, index);
-        if self.playing {
-            self.play(cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn split_at_playhead(&mut self, cx: &mut Context<Self>) {
-        self.checkpoint();
-        // A selected clip on an extra lane splits; otherwise the main track.
-        if let Some(clip) = self.video.selected_lane_clip_at(self.playhead) {
-            self.video.split_lane_clip(clip, self.playhead);
-            return cx.notify();
-        }
-        if self.video.split_at(self.playhead).is_some() {
-            self.captions.clear_selection();
-        }
-        cx.notify();
-    }
-
-    /// Sound and playhead after clips came or went.
-    fn clips_changed(&mut self, cx: &mut Context<Self>) {
-        self.playhead = self.playhead.min(self.duration());
-        if self.playing {
-            self.play(cx);
-        }
-        cx.notify();
-    }
-
     /// Holds the picture under the playhead for a couple of seconds.
     pub(crate) fn freeze_frame(&mut self, cx: &mut Context<Self>) {
         if self.video.clip_at(self.playhead).is_none() {
             self.status = Some("Put the playhead on a main-track clip to freeze its picture".into());
             return cx.notify();
         }
+        if self.video.main_track().locked {
+            return self.say("The main track is locked: unlock it first", cx);
+        }
         self.checkpoint();
         self.clear_selection(cx);
         self.video.freeze_at(self.playhead, FREEZE_DURATION);
-        self.clips_changed(cx);
-    }
-
-    pub(crate) fn copy(&mut self, _: &mut Context<Self>) {
-        if let Some(copied) = self.copied() {
-            self.clipboard = Some(copied);
-        }
-    }
-
-    fn copied(&self) -> Option<Clipboard> {
-        let items = [TextTrack::Texts, TextTrack::Captions].into_iter().find_map(|which| {
-            let items: Vec<_> = self.track(which).selected_captions().cloned().collect();
-            (!items.is_empty()).then_some(Clipboard::Items(which, items))
-        });
-        items.or_else(|| {
-            let mut clip = self.video.copy_selected()?;
-            let path = self.video.asset(*copied_media(&mut clip))?.path.clone();
-            Some(Clipboard::Clip(clip, path))
-        })
-    }
-
-    /// Points a copied clip at its file in this project. False if the file
-    /// isn't here.
-    fn find_copied_media(&self, clipboard: &mut Clipboard) -> bool {
-        let Clipboard::Clip(clip, path) = clipboard else {
-            return true;
-        };
-        let found = self.video.media().iter().find(|asset| asset.path == *path);
-        if let Some(asset) = found {
-            *copied_media(clip) = asset.id;
-        }
-        found.is_some()
-    }
-
-    pub(crate) fn cut(&mut self, cx: &mut Context<Self>) {
-        self.copy(cx);
-        self.delete_selected(cx);
-    }
-
-    pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(mut clipboard) = self.clipboard.take() else {
-            return;
-        };
-        if !self.find_copied_media(&mut clipboard) {
-            self.clipboard = Some(clipboard);
-            self.status = Some("The copied clip's file isn't in this project".into());
-            return cx.notify();
-        }
-        self.checkpoint();
-        self.clear_selection(cx);
-        let at = self.playhead;
-        match &clipboard {
-            Clipboard::Clip(clip, _) => {
-                self.video.paste(clip, at);
-            }
-            Clipboard::Items(which, items) => self.track_mut(*which).paste(items, at),
-        }
-        self.clipboard = Some(clipboard);
-        self.clips_changed(cx);
-    }
-
-    /// Copies what is selected right after itself.
-    pub(crate) fn duplicate(&mut self, cx: &mut Context<Self>) {
-        if self.video.selected().is_some() {
-            self.checkpoint();
-            self.video.duplicate_selected();
-            return self.clips_changed(cx);
-        }
-        for which in [TextTrack::Texts, TextTrack::Captions] {
-            let items: Vec<_> = self.track(which).selected_captions().cloned().collect();
-            if let Some(end) = items.iter().map(|item| item.end).max_by(f64::total_cmp) {
-                self.checkpoint();
-                self.track_mut(which).paste(&items, end);
-                return cx.notify();
-            }
-        }
+        self.edited(cx);
     }
 
     /// Moves the selected video clip's sound to an audio track of its own.
@@ -628,17 +681,7 @@ impl Project {
         self.checkpoint();
         self.video.detach_audio(clip);
         self.status = Some("The sound is on its own audio track now".into());
-        self.clips_changed(cx);
-    }
-
-    /// Placement, color or background of a clip. `new_step` starts an undo
-    /// step; the rest of a slider's drag goes without.
-    pub(crate) fn set_look(&mut self, clip: ClipId, look: Look, new_step: bool, cx: &mut Context<Self>) {
-        if new_step {
-            self.checkpoint();
-        }
-        self.video.set_look(clip, look);
-        cx.notify();
+        self.edited(cx);
     }
 
     pub(crate) fn colors_to_all(&mut self, clip: ClipId, cx: &mut Context<Self>) {
@@ -662,27 +705,8 @@ impl Project {
         }
     }
 
-    pub(crate) fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        self.checkpoint();
-        let deleted_clip = self.video.delete_selected();
-        self.captions.delete_selected();
-        self.texts.delete_selected();
-        if let Some(clip) = self.selected_transition.take() {
-            self.video.set_transition(clip, None);
-        }
-        if deleted_clip {
-            self.playhead = self.playhead.min(self.duration());
-            if self.playing {
-                self.play(cx);
-            }
-        }
-        cx.notify();
-    }
-
     pub(crate) fn add_to_timeline(&mut self, media: MediaId, cx: &mut Context<Self>) {
-        self.checkpoint();
-        self.video.append(media);
-        cx.notify();
+        self.edit(cx, |project| project.video.append(media));
     }
 
     /// Puts media on an overlay or audio lane at the playhead.
@@ -691,63 +715,13 @@ impl Project {
         self.clear_selection(cx);
         let at = self.playhead;
         self.video.add_to_lane(kind, media, at);
-        cx.notify();
-    }
-
-    pub(crate) fn set_speed(&mut self, clip: ClipId, speed: f64, cx: &mut Context<Self>) {
-        self.checkpoint_coalesced(format!("speed-{clip}"));
-        self.video.set_speed(clip, speed);
-        self.playhead = self.playhead.min(self.duration());
-        if self.playing {
-            self.play(cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn set_fades(&mut self, clip: ClipId, fade_in: f64, fade_out: f64, cx: &mut Context<Self>) {
-        self.checkpoint_coalesced(format!("fades-{clip}"));
-        self.video.set_fades(clip, fade_in, fade_out);
-        if self.playing {
-            self.play(cx);
-        }
-        cx.notify();
+        self.edited(cx);
     }
 
     pub(crate) fn set_lane_duck(&mut self, lane: LaneId, duck: bool, cx: &mut Context<Self>) {
         self.checkpoint();
         self.video.set_lane_duck(lane, duck);
-        if self.playing {
-            self.play(cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn set_volume(&mut self, clip: ClipId, volume: f32, cx: &mut Context<Self>) {
-        self.checkpoint_coalesced(format!("volume-{clip}"));
-        self.video.set_volume(clip, volume);
-        if self.playing {
-            self.play(cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn set_overlay_layout(&mut self, clip: ClipId, scale: f32, position: (f32, f32), cx: &mut Context<Self>) {
-        self.checkpoint_coalesced(format!("layout-{clip}"));
-        self.video.set_overlay_layout(clip, scale, position);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_lane_mute(&mut self, lane: LaneId, cx: &mut Context<Self>) {
-        self.checkpoint();
-        self.video.toggle_lane_mute(lane);
-        if self.playing {
-            self.play(cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn move_lane_clip(&mut self, clip: ClipId, start: f64, cx: &mut Context<Self>) {
-        self.video.move_lane_clip(clip, start);
+        self.replay(cx);
         cx.notify();
     }
 
@@ -766,7 +740,7 @@ impl Project {
     /// an audio lane for their sound); sound-only files always go to an
     /// audio lane at the playhead, like music in CapCut.
     pub(crate) fn import_to(&mut self, paths: Vec<PathBuf>, target: ImportTarget, cx: &mut Context<Self>) {
-        self.status = Some(format!("Importing {} file(s)…", paths.len()).into());
+        self.status = Some(format!("Importing {}…", counted(paths.len(), "file")).into());
         cx.notify();
         let probing = cx.background_spawn(async move {
             paths
@@ -784,24 +758,22 @@ impl Project {
                 if project.generation != generation {
                     return;
                 }
-                project.checkpoint();
+                // Nothing to undo if none could be read.
+                if results.iter().any(|(_, info)| info.is_ok()) {
+                    project.checkpoint();
+                }
+                let mut target = target;
                 let mut imported = 0;
                 let mut failed = Vec::new();
                 for (path, info) in results {
                     match info {
                         Ok(info) => {
-                            let (has_video, still) = (info.video.is_some(), info.still);
-                            let id = project.video.add_media(path.clone(), info);
-                            let at = project.playhead;
-                            match (has_video, target) {
-                                (true, _) if still || target == ImportTarget::Main => {
-                                    project.video.append(id);
-                                }
-                                _ => {
-                                    project.video.add_to_lane(LaneKind::Audio, id, at);
-                                }
+                            let (id, new) = project.library_item(path.clone(), info);
+                            project.place_import(id, &mut target);
+                            project.ui.selected_media = Some(id);
+                            if new {
+                                project.load_previews(id, path, cx);
                             }
-                            project.load_previews(id, path, cx);
                             imported += 1;
                         }
                         Err(error) => failed.push(format!(
@@ -811,11 +783,11 @@ impl Project {
                     }
                 }
                 project.status = Some(if failed.is_empty() {
-                    format!("Imported {imported} file(s)").into()
+                    format!("Imported {}", counted(imported, "file")).into()
                 } else {
-                    format!("Imported {imported}; could not open {}", failed.join(", ")).into()
+                    format!("Could not open {}", failed.join(", ")).into()
                 });
-                cx.notify();
+                project.edited(cx);
             });
         })
         .detach();
@@ -833,8 +805,13 @@ impl Project {
         };
         let (has_video, has_audio, duration) =
             (asset.info.video.is_some(), asset.info.has_audio, asset.info.duration);
+        release(self.forget_previews(id), cx);
+        self.previewed.insert(id, path.clone());
         if has_video {
             self.load_thumbnail(id, path.clone(), duration, cx);
+            if !self.video.asset(id).is_some_and(|asset| asset.info.still) {
+                self.queue_filmstrip(id, path.clone(), duration, cx);
+            }
         }
         if has_audio {
             let generation = self.generation;
@@ -901,45 +878,6 @@ impl Project {
         cx.notify();
     }
 
-    /// Asks where to save, then renders the timeline to an MP4 in the background.
-    pub(crate) fn export(&mut self, cx: &mut Context<Self>) {
-        self.export_dialog = false;
-        if self.export.is_some() {
-            return;
-        }
-        if self.duration() <= 0.0 {
-            self.status = Some("Nothing to export: the timeline is empty".into());
-            cx.notify();
-            return;
-        }
-        let directory = crate::paths::videos_dir();
-        let name = match &self.file {
-            Some(_) => format!("{}.mp4", self.name()),
-            None => "OpenCut export.mp4".to_string(),
-        };
-        let chosen = cx.prompt_for_new_path(&directory, Some(&name));
-        let generation = self.generation;
-        cx.spawn(async move |this, cx| {
-            let mut path = match chosen.await {
-                Ok(Ok(Some(path))) => path,
-                // No file dialogs on this desktop (Linux without a portal):
-                // save under a free name in the videos folder.
-                Ok(Err(_)) => crate::paths::unused(directory.join(name)),
-                _ => return,
-            };
-            if path.extension().is_none() {
-                path.set_extension("mp4");
-                path = crate::paths::unused(path);
-            }
-            let _ = this.update(cx, |project, cx| {
-                if project.generation == generation {
-                    project.start_export(path, cx)
-                }
-            });
-        })
-        .detach();
-    }
-
     fn is_footage(&self, path: &Path) -> bool {
         // The project as saved counts too: its file still needs those media.
         let mut media = self.video.media().iter().chain(self.saved.video.media());
@@ -949,63 +887,6 @@ impl Project {
     /// Whether writing to `path` would destroy the footage or the project.
     pub(crate) fn uses_file(&self, path: &Path) -> bool {
         self.is_footage(path) || self.file.as_ref().is_some_and(|file| same_file(file, path))
-    }
-
-    fn start_export(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.uses_file(&path) {
-            self.status = Some(FILE_IN_USE.into());
-            return cx.notify();
-        }
-        if self.playing {
-            self.pause(cx);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let job = ExportJob {
-            video: self.video.clone(),
-            captions: self.captions.clone(),
-            texts: self.texts.clone(),
-            duration: self.duration(),
-            options: self.export_options,
-        };
-        let events = crate::export::spawn(job, path.clone(), cancel.clone());
-        self.export = Some(ExportProgress {
-            fraction: 0.0,
-            cancel,
-        });
-        self.exported = None;
-        self.status = Some("Exporting…".into());
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            while let Ok(event) = events.recv_async().await {
-                let finished = !matches!(event, ExportEvent::Progress(_));
-                let _ = this.update(cx, |project, cx| {
-                    match event {
-                        ExportEvent::Progress(fraction) => {
-                            if let Some(export) = &mut project.export {
-                                export.fraction = fraction;
-                            }
-                        }
-                        ExportEvent::Done { encoder } => {
-                            project.export = None;
-                            project.status = Some(
-                                format!("Exported {} ({encoder})", path.display()).into(),
-                            );
-                            project.exported = Some(path.clone());
-                        }
-                        ExportEvent::Failed(error) => {
-                            project.export = None;
-                            project.status = Some(error.into());
-                        }
-                    }
-                    cx.notify();
-                });
-                if finished {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     /// The chosen source, or `All` if its track or clip is gone.
@@ -1025,23 +906,8 @@ impl Project {
     pub(crate) fn caption_source_label(&self, source: CaptionSource) -> String {
         match source {
             CaptionSource::All => "All tracks".into(),
-            CaptionSource::Main => "Main track".into(),
-            CaptionSource::Lane(lane) => {
-                let lanes = self.video.lanes();
-                let Some(found) = lanes.iter().find(|l| l.id == lane) else {
-                    return "Track".into();
-                };
-                let number = lanes
-                    .iter()
-                    .filter(|l| l.kind == found.kind)
-                    .position(|l| l.id == lane)
-                    .unwrap_or(0)
-                    + 1;
-                match found.kind {
-                    LaneKind::Video => format!("Overlay {number}"),
-                    LaneKind::Audio => format!("Audio {number}"),
-                }
-            }
+            CaptionSource::Main => self.track_name(TrackId::Main),
+            CaptionSource::Lane(lane) => self.track_name(TrackId::Lane(lane)),
             CaptionSource::Clip(clip) => {
                 let media = self
                     .video
@@ -1222,7 +1088,10 @@ impl Project {
 
     /// Changes since the last save (or since it was opened).
     pub(crate) fn is_dirty(&self) -> bool {
-        !self.snapshot().same_content(&self.saved)
+        // Asked on every frame drawn, so without copying the edit.
+        !(self.captions.content_eq(&self.saved.captions)
+            && self.texts.content_eq(&self.saved.texts)
+            && self.video.content_eq(&self.saved.video))
     }
 
     pub(crate) fn name(&self) -> String {
@@ -1232,9 +1101,18 @@ impl Project {
             .map_or("Untitled".to_string(), |stem| stem.to_string_lossy().into_owned())
     }
 
-    /// Starts the background work: autosave every 30 seconds, and one
-    /// check for a newer release.
+    /// Starts the background work: autosave every 30 seconds, one check for
+    /// a newer release, and the list of fonts.
     pub(crate) fn start_background_tasks(&mut self, cx: &mut Context<Self>) {
+        let reading = cx.background_spawn(async { crate::captions::font_families() });
+        cx.spawn(async move |this, cx| {
+            let fonts = reading.await;
+            let _ = this.update(cx, |project, cx| {
+                project.ui.fonts = fonts;
+                cx.notify();
+            });
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(30)).await;
@@ -1397,8 +1275,8 @@ impl Project {
                 self.saved = self.snapshot();
                 crate::paths::remember_project(&path);
                 self.status = Some(match self.missing.len() {
-                    0 => format!("Opened {}", path.display()).into(),
-                    n => format!("Opened; {n} media file(s) not found: locate them in Media").into(),
+                    0 => format!("Opened {}", path.file_stem().unwrap_or_default().to_string_lossy()).into(),
+                    n => format!("Opened; {} not found: locate in Media", counted(n, "media file")).into(),
                 });
                 self.file = Some(path);
             }
@@ -1457,6 +1335,13 @@ impl Project {
         }
         self.generation += 1;
         self.cancel_autocaption(cx);
+        self.abandon_recording(cx);
+        self.stop_finding_beats();
+        self.measuring.clear();
+        (self.mark_in, self.mark_out) = (None, None);
+        self.ui.new_project();
+        self.export_dialog = false;
+        self.caption_source = CaptionSource::All;
         self.captions = state.captions;
         self.texts = state.texts;
         self.video = state.video;
@@ -1464,8 +1349,11 @@ impl Project {
         self.history = History::default();
         self.playhead = 0.0;
         self.missing = missing;
-        self.thumbnails.clear();
+        let mut pictures = self.filmstrips.clear();
+        pictures.extend(self.thumbnails.drain().map(|(_, picture)| picture));
+        release(pictures, cx);
         self.waveforms.clear();
+        self.previewed = self.video.media().iter().map(|asset| (asset.id, asset.path.clone())).collect();
         let assets: Vec<_> = self
             .video
             .media()
@@ -1493,10 +1381,8 @@ impl Project {
                 Ok(info) => {
                     project.checkpoint();
                     let old = project.video.asset(media).map(|asset| asset.path.clone());
-                    if let Some(Clipboard::Clip(_, copied)) = &mut project.clipboard
-                        && Some(&*copied) == old.as_ref()
-                    {
-                        *copied = path.clone();
+                    if let (Some(clipboard), Some(old)) = (&mut project.clipboard, old) {
+                        clipboard.file_moved(&old, &path);
                     }
                     project.video.relink(media, path.clone(), info);
                     project.missing.retain(|id| *id != media);
@@ -1514,6 +1400,33 @@ impl Project {
     }
 }
 
+/// Takes pictures no longer shown out of the graphics memory. Deferred: the
+/// window being drawn or clicked in is out of reach until then.
+fn release(pictures: Vec<Arc<RenderImage>>, cx: &mut Context<Project>) {
+    if !pictures.is_empty() {
+        cx.defer(move |cx| pictures.into_iter().for_each(|picture| cx.drop_image(picture, None)));
+    }
+}
+
+/// "1 file", "2 files".
+fn counted(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
+}
+
+/// The time `frames` from the frame at `time`.
+fn frame_step(time: f64, frame_rate: f64, frames: i32) -> f64 {
+    ((time * frame_rate).round() + f64::from(frames)) / frame_rate
+}
+
+/// The next speed of J and L, from the one playing now: 1, 2, 4 either way.
+fn shuttle_rate(current: Option<f64>, forward: bool) -> f64 {
+    let way = if forward { 1.0 } else { -1.0 };
+    match current {
+        Some(rate) if rate * way > 0.0 => (rate * 2.0).clamp(-4.0, 4.0),
+        _ => way,
+    }
+}
+
 /// A free autosave name no other running window can pick.
 fn own_autosave_file() -> PathBuf {
     let name = format!("autosave {}.{}", std::process::id(), crate::project_file::EXTENSION);
@@ -1524,14 +1437,14 @@ fn own_autosave_file() -> PathBuf {
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
+    pub(super) fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("opencut-desktop-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn info() -> media::MediaInfo {
+    pub(super) fn info() -> media::MediaInfo {
         media::MediaInfo {
             duration: 60.0,
             video: Some(media::VideoInfo { width: 160, height: 90, frame_rate: 30.0 }),
@@ -1540,7 +1453,7 @@ mod tests {
         }
     }
 
-    fn with_clip(path: impl Into<PathBuf>) -> Project {
+    pub(super) fn with_clip(path: impl Into<PathBuf>) -> Project {
         let mut project = Project::new();
         let media = project.video.add_media(path.into(), info());
         let clip = project.video.append(media);
@@ -1618,22 +1531,43 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_clip_follows_its_file_not_its_id() {
-        let first = with_clip("interview.mp4");
-        let mut copied = first.copied().unwrap();
+    fn a_media_id_used_again_starts_afresh() {
+        let mut project = with_clip("a.mp4");
+        let before = VideoTrack::default();
+        let id = project.video.media()[0].id;
+        project.previewed.insert(id, "a.mp4".into());
+        project.waveforms.insert(id, Default::default());
+        assert!(project.changed_files().is_empty());
+        // The import undone, and another file imported.
+        project.video = before;
+        assert_eq!(project.video.add_media("b.mp4".into(), info()), id);
+        assert_eq!(project.changed_files(), [(id, PathBuf::from("b.mp4"))]);
+        project.forget_previews(id);
+        assert!(project.waveforms.is_empty());
+    }
 
-        // Another project, or another import after an undo: same id.
-        let other = with_clip("intro.mp4");
-        assert_eq!(other.video.media()[0].id, first.video.media()[0].id);
-        assert!(!other.find_copied_media(&mut copied));
+    #[test]
+    fn a_picked_keyframe_that_is_gone_is_let_go() {
+        let mut project = with_clip("a.mp4");
+        let clip = project.video.selected().unwrap();
+        project.video.add_keyframe(clip, crate::keyframes::Property::Zoom, 2.0);
+        project.ui.keyframe = Some((clip, 2.0));
+        project.drop_lost_keyframe();
+        assert_eq!(project.ui.keyframe, Some((clip, 2.0)));
+        project.video.remove_keyframe(clip, crate::keyframes::Property::Zoom, 2.0);
+        project.drop_lost_keyframe();
+        assert_eq!(project.ui.keyframe, None);
+    }
 
-        // The same file under another id.
-        let mut both = with_clip("intro.mp4");
-        let id = both.video.add_media("interview.mp4".into(), info());
-        assert!(both.find_copied_media(&mut copied));
-        let Clipboard::Clip(clip, _) = &mut copied else {
-            panic!("a clip was copied");
-        };
-        assert_eq!(*copied_media(clip), id);
+    #[test]
+    fn frames_and_shuttle_speeds_step_evenly() {
+        assert_eq!(frame_step(1.0, 25.0, 1), 26.0 / 25.0);
+        // From between two frames it lands on one.
+        assert_eq!(frame_step(1.013, 25.0, -1), 24.0 / 25.0);
+        assert_eq!(shuttle_rate(None, true), 1.0);
+        assert_eq!(shuttle_rate(Some(1.0), true), 2.0);
+        assert_eq!(shuttle_rate(Some(4.0), true), 4.0);
+        assert_eq!(shuttle_rate(Some(2.0), false), -1.0);
+        assert_eq!(shuttle_rate(Some(-1.0), false), -2.0);
     }
 }

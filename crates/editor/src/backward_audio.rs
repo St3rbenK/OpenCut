@@ -66,8 +66,7 @@ mod tests {
         }
         assert_eq!(backward.len(), 5 * RATE as usize);
         let expected = forward[..backward.len()].chunks_exact(2).rev().flatten();
-        // The coder starts up a little differently after a seek.
-        let off = backward.iter().zip(expected).skip(4000).fold(0f32, |most, (a, b)| most.max((a - b).abs()));
-        assert!(backward.iter().any(|s| s.abs() > 0.05) && off < 0.05, "{off}");
+        let off = backward.iter().zip(expected).fold(0f32, |most, (a, b)| most.max((a - b).abs()));
+        assert!(backward.iter().any(|s| s.abs() > 0.05) && off < 0.012, "{off}");
     }
 }

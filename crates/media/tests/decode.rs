@@ -61,10 +61,52 @@ fn playing_backward_shows_the_same_frames() {
     for time in steps.map(|step| step as f64 / 30.0) {
         let (a, b) = (forward.frame_at(time).unwrap().unwrap(), backward.frame_at(time).unwrap().unwrap());
         assert_eq!(a.time, b.time, "at {time}");
-        assert!(a.bgra == b.bgra, "at {time}");
+        // Scaled down before its colors are converted, not after.
+        let off = a.bgra.iter().zip(&b.bgra).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(a.bgra.len() == b.bgra.len() && off <= 4, "at {time}: {off}");
     }
     // Past the end, the last frame stays.
     assert_eq!(color(&backward.frame_at(9.0).unwrap().unwrap()), 'b');
+}
+
+#[test]
+fn keyframes_come_by_themselves() {
+    let mut decoder = media::VideoDecoder::open(&fixture(), 80, 80).unwrap();
+    for time in [2.9, 0.0, 1.5] {
+        let key = decoder.keyframe_at(time).unwrap().unwrap();
+        assert!(key.time <= time + 1e-3, "{} at {time}", key.time);
+        // It is the very picture decoding everything gives there, and
+        // decoding on afterwards works.
+        let full = decoder.frame_at(key.time).unwrap().unwrap();
+        assert!(full.time == key.time && full.bgra == key.bgra);
+        assert!((decoder.frame_at(time).unwrap().unwrap().time - time).abs() < 0.05);
+    }
+}
+
+/// Reading on from any moment gives the samples that are there when the
+/// file is read from its start, also when the rate has to change.
+#[test]
+fn sought_audio_is_in_step_from_its_first_sample() {
+    for rate in [48_000, 44_100, 16_000] {
+        let read = |time: f64| {
+            let mut decoder = media::AudioDecoder::open(&fixture(), rate).unwrap();
+            decoder.seek(time).unwrap();
+            let mut samples = Vec::new();
+            while let Some(more) = decoder.next_samples().unwrap() {
+                samples.extend(more);
+            }
+            samples
+        };
+        let whole = read(0.0);
+        for time in [0.5, 1.2345, 2.0] {
+            let from = (time * rate as f64).round() as usize * 2;
+            let part = read(time);
+            let off = |shift: usize| {
+                whole[from + shift..].iter().zip(&part).take(2000).fold(0f32, |most, (a, b)| most.max((a - b).abs()))
+            };
+            assert!(off(0) < 0.012, "{rate} Hz at {time}: {}", off(0));
+        }
+    }
 }
 
 #[test]

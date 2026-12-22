@@ -217,13 +217,14 @@ mod tests {
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         json["version"] = 2.into();
         json["video"].as_object_mut().unwrap().remove("main");
+        assert!(json["video"].as_object_mut().unwrap().remove("master_volume").is_some());
         let forget = |value: &mut serde_json::Value, names: &[&str]| {
             for name in names {
                 assert!(value.as_object_mut().unwrap().remove(*name).is_some(), "{name}");
             }
         };
         let clip = |value: &mut serde_json::Value| {
-            forget(value, &["reversed", "effects", "animations", "keyframes", "sound"]);
+            forget(value, &["reversed", "effects", "animations", "keyframes", "sound", "phase"]);
             forget(&mut value["look"], &["filter", "crop", "mask", "blend"]);
             forget(&mut value["look"]["color"], &["hue", "highlights", "shadows", "tint"]);
         };
@@ -232,15 +233,25 @@ mod tests {
             clip(value);
         }
         for lane in json["video"]["lanes"].as_array_mut().unwrap() {
-            forget(lane, &["hidden", "locked", "name"]);
+            forget(lane, &["hidden", "locked", "name", "volume"]);
             for value in lane["clips"].as_array_mut().unwrap() {
                 forget(value, &["frozen"]);
                 clip(value);
             }
         }
+        for track in ["captions", "texts"] {
+            for item in json[track]["captions"].as_array_mut().unwrap() {
+                forget(item, &["phase"]);
+            }
+        }
         std::fs::write(&path, json.to_string()).unwrap();
         let loaded = load(&path).unwrap();
         assert!(loaded.state.same_content(&state));
+        // A version 3 file from before tracks had a volume.
+        json["version"] = 3.into();
+        json["video"]["main"] = serde_json::json!({"hidden": false, "muted": false, "locked": false, "name": ""});
+        std::fs::write(&path, json.to_string()).unwrap();
+        assert!(load(&path).unwrap().state.same_content(&state));
         let _ = std::fs::remove_dir_all(dir);
     }
 

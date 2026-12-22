@@ -10,9 +10,10 @@ mod assets;
 mod audio;
 // The editing engine, shared with the Android app.
 use editor::{
-    autocaption, captions, export, history, look, paths, project_file, render, video_track,
+    autocaption, captions, export, history, keyframes, look, paths, project_file, render, video_track,
 };
 mod components;
+mod drag;
 mod frames;
 mod panels;
 mod project;

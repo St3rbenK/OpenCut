@@ -106,13 +106,13 @@ impl Animations {
     }
 
     /// `look` moved the way the animations have it `time` seconds into a
-    /// clip `length` long, and how much of the picture a wipe shows, from
+    /// clip `length` long, whose loop had already run for `phase` seconds, and how much of the picture a wipe shows, from
     /// its left edge (1: all). `size` is the picture's before zoom, in frame
     /// widths and heights: slides take it all the way out.
-    pub fn apply(&self, mut look: Look, time: f64, length: f64, size: (f32, f32)) -> (Look, f32) {
+    pub fn apply(&self, mut look: Look, time: f64, phase: f64, length: f64, size: (f32, f32)) -> (Look, f32) {
         let mut shown = 1.0;
         if let Some(repeat) = self.repeat {
-            let wave = (time / repeat.duration * std::f64::consts::TAU).sin() as f32;
+            let wave = ((time + phase) / repeat.duration * std::f64::consts::TAU).sin() as f32;
             match repeat.kind {
                 LoopKind::Pulse => look.zoom *= 1.0 + 0.06 * wave,
                 LoopKind::Swing => look.rotation += 6.0 * wave,
@@ -199,7 +199,7 @@ mod tests {
         for kind in AnimationKind::ALL {
             let animation = Some(Animation { kind, duration: 1.0 });
             let both = Animations { enter: animation, exit: animation, repeat: None };
-            let at = |time| both.apply(look, time, 4.0, (1.0, 1.0));
+            let at = |time| both.apply(look, time, 0.0, 4.0, (1.0, 1.0));
             for away in [0.0, 4.0] {
                 let (moved, shown) = at(away);
                 assert!(shown < 0.01 || !close(moved, look), "{kind:?} at {away}");
@@ -215,7 +215,7 @@ mod tests {
     fn a_slide_keeps_its_direction() {
         let animation = Some(Animation { kind: AnimationKind::SlideLeft, duration: 1.0 });
         let both = Animations { enter: animation, exit: animation, repeat: None };
-        let x = |time| both.apply(Look::default(), time, 4.0, (1.0, 1.0)).0.offset.0;
+        let x = |time| both.apply(Look::default(), time, 0.0, 4.0, (1.0, 1.0)).0.offset.0;
         assert!(x(0.0) > 0.99 && x(0.5) > 0.0 && x(3.5) < 0.0 && x(4.0) < -0.99);
     }
 
@@ -225,7 +225,7 @@ mod tests {
         let both = Animations { enter: animation, exit: animation, repeat: None };
         for (size, zoom, offset) in [(1.0, 1.0, 0.0), (3.2, 1.0, 0.0), (1.0, 2.5, 0.3), (0.3, 4.0, -0.4)] {
             let look = Look { zoom, offset: (offset, 0.0), ..Look::default() };
-            let x = |time| both.apply(look, time, 4.0, (size, 1.0)).0.offset.0;
+            let x = |time| both.apply(look, time, 0.0, 4.0, (size, 1.0)).0.offset.0;
             let half = size * zoom / 2.0;
             assert!(0.5 + x(0.0) - half >= 0.999 && 0.5 + x(4.0) + half <= 0.001, "{size} {zoom} {offset}");
         }
@@ -235,7 +235,7 @@ mod tests {
     fn a_short_clip_fits_both_ends() {
         let animation = Some(Animation { kind: AnimationKind::Fade, duration: 1.0 });
         let both = Animations { enter: animation, exit: animation, repeat: None };
-        let opacity = |time| both.apply(Look::default(), time, 1.5, (1.0, 1.0)).0.opacity;
+        let opacity = |time| both.apply(Look::default(), time, 0.0, 1.5, (1.0, 1.0)).0.opacity;
         assert!((opacity(0.5) - 0.5).abs() < 1e-6 && opacity(1.0) > 0.99 && (opacity(1.25) - 0.5).abs() < 1e-6);
     }
 
@@ -243,7 +243,7 @@ mod tests {
     fn loops_come_back_around() {
         for kind in LoopKind::ALL {
             let animations = Animations { repeat: Some(Animation { kind, duration: 2.0 }), ..Default::default() };
-            let at = |time| animations.apply(Look::default(), time, 10.0, (1.0, 1.0)).0;
+            let at = |time| animations.apply(Look::default(), time, 0.0, 10.0, (1.0, 1.0)).0;
             assert!(close(at(0.0), at(4.0)) && !close(at(0.5), at(0.0)), "{kind:?}");
         }
     }

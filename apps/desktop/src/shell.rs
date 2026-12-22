@@ -6,18 +6,22 @@ use gpui::{
 };
 
 use crate::assets::{FONT, Icon};
+use crate::captions::Edge;
 use crate::components::{
-    Button, ButtonSize, ButtonVariant, Orientation, ResizablePanelGroup, icon_view, menu, menu_item,
-    menu_line, modal, segmented,
+    Button, ButtonSize, ButtonVariant, FIELD_CONTEXT, KeyboardHome, Orientation, POPOVER_CONTEXT,
+    ResizablePanelGroup, dialog, icon_view, menu, menu_item, menu_line, one_line, segmented,
 };
 use crate::panels::{Browser, Inspector, Preview, Timeline};
-use crate::project::Project;
+use crate::project::{PreviewTool, Project};
 use crate::theme::{ActiveTheme, ThemeChoice};
+
+mod export_dialog;
+mod recorder;
 
 actions!(
     opencut,
     [
-        SelectAll, SplitClip, Undo, Redo, NewProject, OpenProject, SaveProject, SaveProjectAs, Copy,
+        SelectAll, SplitClip, SplitAll, Undo, Redo, NewProject, OpenProject, SaveProject, SaveProjectAs, Copy,
         Cut, Paste, Duplicate, DetachAudio, ExportVideo
     ]
 );
@@ -28,6 +32,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("secondary-a", SelectAll, Some(KEY_CONTEXT)),
         KeyBinding::new("secondary-b", SplitClip, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-shift-b", SplitAll, Some(KEY_CONTEXT)),
         KeyBinding::new("secondary-z", Undo, Some(KEY_CONTEXT)),
         KeyBinding::new("secondary-shift-z", Redo, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-y", Redo, Some(KEY_CONTEXT)),
@@ -46,27 +51,64 @@ pub(crate) fn bind_keys(cx: &mut App) {
 }
 
 /// The keyboard shortcuts, as listed by the ? button.
-fn shortcuts() -> Vec<(String, &'static str)> {
-    let command = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
-    let with = |key: &str| format!("{command}{key}");
-    vec![
-        ("Space".into(), "Play or pause"),
-        ("← →".into(), "Move 1 second (Shift: 0.1)"),
-        ("↑ ↓".into(), "Previous or next cut"),
-        ("Home End".into(), "Start or end"),
-        ("S".into(), "Split at the playhead"),
-        ("F".into(), "Freeze the picture"),
-        ("Backspace".into(), "Delete the selection"),
-        ("Esc".into(), "Select nothing"),
-        (with("C / X / V"), "Copy, cut, paste"),
-        (with("D"), "Duplicate"),
-        (with("Shift+D"), "Detach a video's audio"),
-        (with("Z"), "Undo"),
-        (with("Shift+Z"), "Redo"),
-        (with("A"), "Select all captions or texts"),
-        (with("S"), "Save the project"),
-        (with("O / N"), "Open or new project"),
-        (with("E"), "Export the video"),
+fn shortcuts() -> [(&'static str, Vec<(String, &'static str)>); 4] {
+    let with = |key: &str| with_command(key).to_string();
+    let plain = |key: &str| key.to_string();
+    let undo = if cfg!(target_os = "macos") { "Undo" } else { "Undo (Ctrl+Y: redo)" };
+    [
+        (
+            "Playback",
+            vec![
+                (plain("Space"), "Play or pause"),
+                (plain("J  K  L"), "Play back, pause, play on; again: faster"),
+                (plain("Left / Right"), "Previous or next frame"),
+                (plain("Shift+Left / Right"), "Back or on one second"),
+                (plain("Up / Down"), "Previous or next cut"),
+                (plain("Home / End"), "Start or end"),
+                (plain("F"), "Full screen"),
+                (plain("I  O"), "Mark the start or end to export"),
+                (plain("X"), "Clear the marks"),
+            ],
+        ),
+        (
+            "Editing",
+            vec![
+                (format!("S  {}", with("B")), "Split at the playhead"),
+                (with("Shift+B"), "Split every track"),
+                (plain("Q  W"), "Trim the start or end to the playhead"),
+                (plain("Delete"), "Delete the selection"),
+                (with("C / X / V"), "Copy, cut, paste"),
+                (with("D"), "Duplicate"),
+                (plain("Alt+Left / Right"), "Move the selection one frame"),
+                (with("Arrows"), "Move the selection in the picture; Shift: further"),
+                (plain("Shift+F"), "Freeze the picture"),
+                (with("Shift+D"), "Detach a video's audio"),
+                (plain("M"), "Mark the beats of the music"),
+                (plain("R"), "Record a voice-over"),
+            ],
+        ),
+        (
+            "Timeline",
+            vec![
+                (with("A"), "Select everything"),
+                (plain("Esc"), "Select nothing"),
+                (plain("+  -"), "Zoom in or out"),
+                (plain("Shift+Z"), "Show the whole timeline"),
+                (plain("N"), "Snapping on or off"),
+            ],
+        ),
+        (
+            "Project",
+            vec![
+                (with("Z"), undo),
+                (with("Shift+Z"), "Redo"),
+                (with("S"), "Save"),
+                (with("Shift+S"), "Save as"),
+                (with("O / N"), "Open or new project"),
+                (with("E"), "Export"),
+                (plain("?"), "This list"),
+            ],
+        ),
     ]
 }
 
@@ -78,6 +120,8 @@ pub(crate) struct Shell {
     project: Entity<Project>,
     /// Every panel, with the dividers between them.
     workspace: Entity<ResizablePanelGroup>,
+    /// Also in the workspace; alone in full screen.
+    preview: Entity<Preview>,
     /// The project menu, behind the logo, is open.
     menu_open: bool,
     /// The start screen: new, open, recent projects.
@@ -94,14 +138,6 @@ pub(crate) struct Shell {
     update_dismissed: bool,
 }
 
-/// Credit the H.264 codec's licence asks for, where it is Cisco's.
-fn codec_notice() -> Option<&'static str> {
-    #[cfg(target_os = "linux")]
-    return Some(editor::openh264::NOTICE);
-    #[cfg(not(target_os = "linux"))]
-    None
-}
-
 fn is_project(path: &std::path::Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case(crate::project_file::EXTENSION))
@@ -114,12 +150,12 @@ pub(crate) fn path_from_url(url: &str) -> Option<PathBuf> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&rest[index + 1..index + 3], 16) {
-                decoded.push(byte);
-                index += 3;
-                continue;
-            }
+        // `get`: what follows may be inside a letter.
+        let code = rest.get(index + 1..index + 3).filter(|_| bytes[index] == b'%');
+        if let Some(byte) = code.and_then(|code| u8::from_str_radix(code, 16).ok()) {
+            decoded.push(byte);
+            index += 3;
+            continue;
         }
         decoded.push(bytes[index]);
         index += 1;
@@ -128,6 +164,12 @@ pub(crate) fn path_from_url(url: &str) -> Option<PathBuf> {
     // Windows URLs look like file:///C:/...
     let path = if path.len() > 3 && path.as_bytes()[2] == b':' { &path[1..] } else { &path };
     Some(PathBuf::from(path))
+}
+
+/// Whether a field or an open list has the keyboard.
+fn is_typing(window: &Window) -> bool {
+    let typing = |context: &gpui::KeyContext| context.contains(FIELD_CONTEXT) || context.contains(POPOVER_CONTEXT);
+    window.context_stack().iter().any(typing)
 }
 
 fn project_label(path: &std::path::Path) -> String {
@@ -171,7 +213,11 @@ impl Shell {
             project
         });
         let focus_handle = cx.focus_handle();
+        // What had the keyboard is gone: without this the shortcuts would
+        // wait for a click.
+        cx.on_focus_lost(window, |this: &mut Self, window, _| window.focus(&this.focus_handle)).detach();
         window.focus(&focus_handle);
+        cx.set_global(KeyboardHome(focus_handle.clone()));
 
         // macOS hands double-clicked files over as URLs, even at launch.
         let receiving = project.clone();
@@ -196,13 +242,21 @@ impl Shell {
         cx.defer_in(window, |this: &mut Self, window, cx| this.offer_recovery(window, cx));
 
         cx.observe(&project, Self::show_status).detach();
+        let mut fullscreen = false;
+        cx.observe_in(&project, window, move |_, project, window, cx| {
+            let wanted = project.read(cx).ui.fullscreen;
+            if std::mem::replace(&mut fullscreen, wanted) != wanted && window.is_fullscreen() != wanted {
+                window.toggle_fullscreen();
+            }
+        })
+        .detach();
 
         let browser = cx.new(|cx| Browser::new(project.clone(), cx));
         let preview = cx.new(|cx| Preview::new(project.clone(), focus_handle.clone(), cx));
         let inspector = cx.new(|cx| Inspector::new(project.clone(), cx));
         let timeline = cx.new(|cx| Timeline::new(project.clone(), focus_handle.clone(), cx));
         let right = cx.new(|_| {
-            ResizablePanelGroup::new(Orientation::Horizontal, preview, inspector)
+            ResizablePanelGroup::new(Orientation::Horizontal, preview.clone(), inspector)
                 .minimum_fraction(0.25)
                 .initial_fraction(0.68)
         });
@@ -219,6 +273,7 @@ impl Shell {
 
         Self {
             workspace,
+            preview,
             home_open: !started_with_files,
             generation: project.read(cx).generation(),
             project,
@@ -362,18 +417,18 @@ impl Shell {
     fn shortcuts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = *window.theme();
         let colors = theme.colors;
-        let rows = shortcuts().into_iter().map(|(keys, action)| {
+        let row = |(keys, action): (String, &'static str)| {
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_4()
-                .w(px(300.))
-                .h(px(28.))
+                .h(px(26.))
                 .text_xs()
                 .child(div().text_color(colors.muted_foreground).child(action))
                 .child(
                     div()
+                        .flex_none()
                         .px_1p5()
                         .py_0p5()
                         .rounded(px(4.))
@@ -381,13 +436,25 @@ impl Shell {
                         .font_weight(FontWeight::MEDIUM)
                         .child(keys),
                 )
-        });
+        };
+        let group = |(title, rows): (&'static str, Vec<_>)| {
+            div()
+                .child(div().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                .children(rows.into_iter().map(row))
+        };
+        let [playback, editing, timeline, project] = shortcuts().map(group);
+        let column = || div().flex().flex_col().flex_1().gap_4();
         let shell = cx.entity();
-        modal(
+        dialog(
             "shortcuts-backdrop",
-            680.,
+            760.,
+            0.,
             "Keyboard shortcuts",
-            div().flex().flex_wrap().justify_between().gap_x_6().children(rows),
+            div()
+                .flex()
+                .gap_8()
+                .child(column().child(playback).child(project))
+                .child(column().child(editing).child(timeline)),
             window,
             move |_, cx| {
                 shell.update(cx, |this, cx| {
@@ -408,103 +475,6 @@ impl Shell {
             self.leave_home(cx);
             self.with_project(cx, |project, cx| project.import(paths, cx));
         }
-    }
-
-    /// The export window: resolution, frame rate and quality, with the
-    /// file size to expect.
-    fn export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use crate::export::{ExportQuality, FRAME_RATES, Resolution, encode_settings, estimated_size};
-        let theme = *window.theme();
-        let colors = theme.colors;
-        let project = self.project.read(cx);
-        let options = project.export_options;
-        let settings = encode_settings(&project.video, options);
-        let size = estimated_size(&settings, project.duration());
-        let source_fps = project.video.frame_rate().round() as u32;
-
-        let row = |title: &'static str, content: gpui::AnyElement| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_xs().text_color(colors.muted_foreground).child(title))
-                .child(content)
-        };
-        let choice = |id: String, label: String, selected: bool| {
-            Button::new(gpui::SharedString::from(id), label)
-                .size(ButtonSize::Small)
-                .variant(if selected { ButtonVariant::Default } else { ButtonVariant::Outline })
-        };
-        let set = |change: Box<dyn Fn(&mut crate::export::ExportOptions)>| {
-            let project = self.project.clone();
-            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                project.update(cx, |project, cx| {
-                    change(&mut project.export_options);
-                    cx.notify();
-                })
-            }
-        };
-        let resolutions = div().flex().flex_wrap().gap_1().children(Resolution::ALL.map(|resolution| {
-            choice(format!("res-{}", resolution.label()), resolution.label().into(), options.resolution == resolution)
-                .on_click(set(Box::new(move |o| o.resolution = resolution)))
-        }));
-        let rates = div().flex().flex_wrap().gap_1().children(FRAME_RATES.map(|rate| {
-            let label = match rate {
-                Some(fps) => format!("{fps} fps"),
-                None => format!("Same ({source_fps} fps)"),
-            };
-            choice(format!("fps-{rate:?}"), label, options.frame_rate == rate)
-                .on_click(set(Box::new(move |o| o.frame_rate = rate)))
-        }));
-        let qualities = div().flex().flex_wrap().gap_1().children(ExportQuality::ALL.map(|quality| {
-            choice(format!("q-{}", quality.label()), quality.label().into(), options.quality == quality)
-                .on_click(set(Box::new(move |o| o.quality = quality)))
-        }));
-
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(row("Resolution", resolutions.into_any_element()))
-            .child(row("Frame rate", rates.into_any_element()))
-            .child(row("Quality", qualities.into_any_element()))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_3()
-                    .rounded(theme.radius)
-                    .bg(colors.background)
-                    .text_xs()
-                    .child(icon_view(Icon::Info, 14., colors.muted_foreground))
-                    .child(format!(
-                        "{} × {} · {} fps · MP4 (H.264 + AAC) · about {:.0} MB",
-                        settings.width,
-                        settings.height,
-                        settings.frame_rate,
-                        (size / 1e6).max(1.0)
-                    )),
-            )
-            .children(self::codec_notice().map(|notice| {
-                div().text_xs().text_color(colors.muted_foreground).child(notice)
-            }))
-            .child(
-                Button::new("export-go", "Choose where to save")
-                    .with_icon(Icon::Upload)
-                    .size(ButtonSize::Large)
-                    .full_width()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.with_project(cx, |project, cx| project.export(cx))
-                    })),
-            );
-        let project = self.project.clone();
-        modal("export-backdrop", 460., "Export", content, window, move |_, cx| {
-            project.update(cx, |project, cx| {
-                project.export_dialog = false;
-                cx.notify();
-            })
-        })
     }
 
     /// The project menu, under the logo.
@@ -593,6 +563,12 @@ impl Shell {
         self.after_saving_changes(window, cx, |project, cx| project.new_project(cx));
     }
 
+    /// Whether there is an edit to go back to from the start screen.
+    fn has_edit(&self, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        project.file.is_some() || project.is_dirty() || !project.video.media().is_empty()
+    }
+
     /// The first thing one sees: start something, or go on with something.
     fn home(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let colors = window.theme().colors;
@@ -619,8 +595,8 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(label))
-                            .child(div().text_xs().text_color(colors.muted_foreground).truncate().child(folder)),
+                            .child(one_line(label).text_sm())
+                            .child(one_line(folder).text_xs().text_color(colors.muted_foreground)),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| this.open_recent(path.clone(), window, cx)))
             })
@@ -666,6 +642,17 @@ impl Shell {
                     .flex_col()
                     .gap_4()
                     .w(px(616.))
+                    .when(self.has_edit(cx), |this| {
+                        let back = format!("Back to {}", self.project.read(cx).name());
+                        this.child(
+                            div().flex().child(
+                                Button::new("home-back", back)
+                                    .with_icon(Icon::ArrowLeft)
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| this.leave_home(cx))),
+                            ),
+                        )
+                    })
                     .child(div().text_2xl().font_weight(FontWeight::BOLD).child("What are you making today?"))
                     .child(
                         div()
@@ -702,6 +689,9 @@ impl Shell {
         let update = (!self.update_dismissed).then(|| project.update.clone()).flatten();
         window.set_window_title(&format!("{name}{} — OpenCut", if dirty { " •" } else { "" }));
         let open_menu = self.menu_open.then(|| self.project_menu(window, cx));
+        let home = self.home_open;
+        // Off the start screen there is a project to undo, save and export.
+        let name = if home { SharedString::default() } else { name.into() };
 
         div()
             .relative()
@@ -720,18 +710,20 @@ impl Shell {
                         cx.notify();
                     })),
             )
-            .child(
-                Button::icon("undo", Icon::Undo2, "Undo")
-                    .keys(with_command("Z"))
-                    .disabled(!can_undo)
-                    .on_click(cx.listener(|this, _, _, cx| this.with_project(cx, |project, cx| project.undo(cx)))),
-            )
-            .child(
-                Button::icon("redo", Icon::Redo2, "Redo")
-                    .keys(with_command("Shift+Z"))
-                    .disabled(!can_redo)
-                    .on_click(cx.listener(|this, _, _, cx| this.with_project(cx, |project, cx| project.redo(cx)))),
-            )
+            .when(!home, |this| {
+                this.child(
+                    Button::icon("undo", Icon::Undo2, "Undo")
+                        .keys(with_command("Z"))
+                        .disabled(!can_undo)
+                        .on_click(cx.listener(|this, _, _, cx| this.with_project(cx, |project, cx| project.undo(cx)))),
+                )
+                .child(
+                    Button::icon("redo", Icon::Redo2, "Redo")
+                        .keys(with_command("Shift+Z"))
+                        .disabled(!can_redo)
+                        .on_click(cx.listener(|this, _, _, cx| this.with_project(cx, |project, cx| project.redo(cx)))),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -746,6 +738,7 @@ impl Shell {
                             .text_xs()
                             .text_color(colors.muted_foreground)
                             .child(match (dirty, saved) {
+                                _ if home => "",
                                 (true, _) => "Not saved",
                                 (false, true) => "Saved",
                                 (false, false) => "",
@@ -770,7 +763,7 @@ impl Shell {
                     ),
                 )
             })
-            .when_some(exported.filter(|_| exporting.is_none()), |this, path| {
+            .when_some(exported.filter(|_| exporting.is_none() && !home), |this, path| {
                 this.child(
                     Button::new("show-export", "Show file")
                         .with_icon(Icon::Folder)
@@ -800,6 +793,7 @@ impl Shell {
                             }),
                         )),
                 ),
+                None if home => this,
                 None => this.child(
                     Button::new("export", "Export")
                         .with_icon(Icon::Upload)
@@ -807,15 +801,155 @@ impl Shell {
                         .tooltip("Export the video")
                         .keys(with_command("E"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.with_project(cx, |project, cx| {
-                                project.export_dialog = true;
-                                cx.notify();
-                            })
+                            this.with_project(cx, |project, cx| project.open_export(None, cx))
                         })),
                 ),
             })
             .when_some(open_menu, |this, menu| this.child(menu))
             .into_any_element()
+    }
+
+    /// Whether the editor is what one sees, so its shortcuts may act.
+    fn is_editing(&self, cx: &gpui::App) -> bool {
+        !self.home_open && !self.shortcuts_open && !self.project.read(cx).export_dialog
+    }
+
+    /// `with_project` for shortcuts that change the edit.
+    fn edit(&self, cx: &mut Context<Self>, action: impl FnOnce(&mut Project, &mut Context<Project>)) {
+        if self.is_editing(cx) {
+            self.with_project(cx, action);
+        }
+    }
+
+    /// Closes the topmost thing open, or selects nothing.
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.shortcuts_open || self.menu_open {
+            (self.shortcuts_open, self.menu_open) = (false, false);
+            return cx.notify();
+        }
+        if self.home_open {
+            if self.has_edit(cx) {
+                self.leave_home(cx);
+            }
+            return;
+        }
+        self.with_project(cx, |project, cx| {
+            if project.export_dialog {
+                project.export_dialog = false;
+                cx.notify();
+            } else if project.voice_over().is_some() {
+                project.cancel_recording(cx);
+            } else if project.ui.recorder_open {
+                project.toggle_recorder(cx);
+            } else if project.ui.fullscreen {
+                project.toggle_fullscreen(cx);
+            } else if project.ui.tool != PreviewTool::Move {
+                project.set_tool(PreviewTool::Move, cx);
+            } else {
+                project.clear_selection(cx);
+            }
+        });
+    }
+
+    /// Does something with the whole project, once what is being typed in a
+    /// field is part of it.
+    fn after_typing(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if !is_typing(window) {
+            return action(self, window, cx);
+        }
+        window.focus(&self.focus_handle);
+        // Fields hear that they lost the keyboard as the next frame is drawn.
+        cx.on_next_frame(window, |_, window, cx| cx.on_next_frame(window, action));
+    }
+
+    /// `edit`, for what changes clips: not from inside a field.
+    fn edit_clips(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Project, &mut Context<Project>),
+    ) {
+        if !is_typing(window) {
+            self.edit(cx, action);
+        }
+    }
+
+    /// Shortcuts of one key. Fields and open lists keep theirs, so typing
+    /// never splits a clip or starts playback.
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if is_typing(window) {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        let (shift, alt) = (modifiers.shift, modifiers.alt);
+        let command = modifiers.platform || modifiers.control;
+        let key = event.keystroke.key.as_str();
+        match key {
+            "escape" => {
+                self.escape(cx);
+                return cx.stop_propagation();
+            }
+            "?" | "/" if !command && !alt => {
+                self.shortcuts_open = true;
+                cx.notify();
+                return cx.stop_propagation();
+            }
+            _ => {}
+        }
+        if !self.is_editing(cx) {
+            return;
+        }
+        // Holding these down shouldn't do them over and over.
+        let once = !matches!(key, "left" | "right" | "up" | "down" | "=" | "+" | "-");
+        if once && event.is_held {
+            return;
+        }
+        let handled = self.project.update(cx, |project, cx| {
+            match (key, command, shift, alt) {
+                ("=" | "+", _, _, false) => project.zoom_timeline(true, cx),
+                ("-", _, _, false) => project.zoom_timeline(false, cx),
+                ("0", true, false, false) => project.set_timeline_zoom(1.0, cx),
+                (_, true, ..) => return false,
+                ("left", _, _, true) => project.nudge(-1, cx),
+                ("right", _, _, true) => project.nudge(1, cx),
+                (_, _, _, true) => return false,
+                ("space", ..) => project.toggle_play(cx),
+                ("j", ..) => project.shuttle(false, cx),
+                ("k", ..) => project.pause_or_stop(cx),
+                ("l", ..) => project.shuttle(true, cx),
+                ("left", _, false, _) => project.step_frames(-1, cx),
+                ("right", _, false, _) => project.step_frames(1, cx),
+                ("left", ..) => project.seek(project.playhead - 1.0, cx),
+                ("right", ..) => project.seek(project.playhead + 1.0, cx),
+                ("up", ..) => project.seek_cut(false, cx),
+                ("down", ..) => project.seek_cut(true, cx),
+                ("home", ..) => project.seek(0.0, cx),
+                ("end", ..) => project.seek(project.duration(), cx),
+                ("s", ..) => project.split_at_playhead(cx),
+                ("q", ..) => project.trim_to_playhead(Edge::Start, cx),
+                ("w", ..) => project.trim_to_playhead(Edge::End, cx),
+                ("backspace" | "delete", ..) => project.delete_selected(cx),
+                ("f", _, true, _) => project.freeze_frame(cx),
+                ("f", ..) => project.toggle_fullscreen(cx),
+                ("i", ..) => project.set_mark_in(cx),
+                ("o", ..) => project.set_mark_out(cx),
+                ("x", ..) => project.clear_marks(cx),
+                ("m", ..) => project.toggle_beats_here(cx),
+                ("n", ..) => project.toggle_snapping(cx),
+                ("r", ..) => project.toggle_recorder(cx),
+                ("z", _, true, _) => project.set_timeline_zoom(1.0, cx),
+                _ => return false,
+            }
+            true
+        });
+        if handled {
+            cx.stop_propagation();
+        }
     }
 
     fn with_project(
@@ -832,141 +966,67 @@ impl Render for Shell {
         let colors = window.theme().colors;
         let top_bar = self.top_bar(window, cx);
         let home = self.home_open.then(|| self.home(window, cx));
-        let export_dialog = self
-            .project
-            .read(cx)
-            .export_dialog
-            .then(|| self.export_dialog(window, cx));
+        let project = self.project.read(cx);
+        let (exporting, fullscreen) = (project.export_dialog, project.ui.fullscreen && !self.home_open);
+        let recording = project.ui.recorder_open || project.voice_over().is_some();
+        let export_dialog = exporting.then(|| self.export_dialog(window, cx));
+        // Over the voice-over card, not behind it.
+        let toast_bottom = if recording && !self.home_open { 230. } else { 18. };
+        let recorder = (recording && !self.home_open).then(|| self.recorder(window, cx));
         let shortcuts = self.shortcuts_open.then(|| self.shortcuts_dialog(window, cx));
 
         div()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &NewProject, window, cx| {
-                this.new_project(window, cx)
+                this.after_typing(window, cx, Self::new_project)
             }))
-            .on_action(cx.listener(|this, _: &OpenProject, window, cx| this.open_dialog(window, cx)))
-            .on_action(cx.listener(|this, _: &SaveProject, _, cx| {
-                this.with_project(cx, |project, cx| project.save(cx))
+            .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
+                this.after_typing(window, cx, Self::open_dialog)
             }))
-            .on_action(cx.listener(|this, _: &SaveProjectAs, _, cx| {
-                this.with_project(cx, |project, cx| project.save_as(cx))
+            .on_action(cx.listener(|this, _: &SaveProject, window, cx| {
+                this.after_typing(window, cx, |this, _, cx| this.with_project(cx, |project, cx| project.save(cx)))
+            }))
+            .on_action(cx.listener(|this, _: &SaveProjectAs, window, cx| {
+                this.after_typing(window, cx, |this, _, cx| this.with_project(cx, |project, cx| project.save_as(cx)))
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
-                this.with_project(cx, |project, cx| {
-                    let texts = project.texts.selection_len() > 0;
-                    project.clear_selection(cx);
-                    if texts {
-                        project.texts.select_all();
-                    } else {
-                        project.captions.select_all();
-                    }
-                    cx.notify();
-                })
+                this.edit(cx, |project, cx| project.select_all(cx))
             }))
             .on_action(cx.listener(|this, _: &Undo, _, cx| {
-                this.with_project(cx, |project, cx| project.undo(cx))
+                this.edit(cx, |project, cx| project.undo(cx))
             }))
             .on_action(cx.listener(|this, _: &Redo, _, cx| {
-                this.with_project(cx, |project, cx| project.redo(cx))
+                this.edit(cx, |project, cx| project.redo(cx))
             }))
-            .on_action(cx.listener(|this, _: &SplitClip, _, cx| {
-                this.with_project(cx, |project, cx| project.split_at_playhead(cx))
+            .on_action(cx.listener(|this, _: &SplitClip, window, cx| {
+                this.edit_clips(window, cx, |project, cx| project.split_at_playhead(cx))
+            }))
+            .on_action(cx.listener(|this, _: &SplitAll, window, cx| {
+                this.edit_clips(window, cx, |project, cx| project.split_all_tracks(cx))
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| {
-                this.with_project(cx, |project, cx| project.copy(cx))
+                this.edit(cx, |project, cx| project.copy(cx))
             }))
             .on_action(cx.listener(|this, _: &Cut, _, cx| {
-                this.with_project(cx, |project, cx| project.cut(cx))
+                this.edit(cx, |project, cx| project.cut(cx))
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| {
-                this.with_project(cx, |project, cx| project.paste(cx))
+                this.edit(cx, |project, cx| project.paste(cx))
             }))
-            .on_action(cx.listener(|this, _: &Duplicate, _, cx| {
-                this.with_project(cx, |project, cx| project.duplicate(cx))
+            .on_action(cx.listener(|this, _: &Duplicate, window, cx| {
+                this.edit_clips(window, cx, |project, cx| project.duplicate(cx))
             }))
-            .on_action(cx.listener(|this, _: &DetachAudio, _, cx| {
-                this.with_project(cx, |project, cx| project.detach_audio(cx))
+            .on_action(cx.listener(|this, _: &DetachAudio, window, cx| {
+                this.edit_clips(window, cx, |project, cx| project.detach_audio(cx))
             }))
             .on_action(cx.listener(|this, _: &ExportVideo, _, cx| {
-                this.with_project(cx, |project, cx| {
-                    project.export_dialog = true;
-                    cx.notify();
-                })
+                this.edit(cx, |project, cx| project.open_export(None, cx))
             }))
             .on_drop(cx.listener(|this, dropped: &gpui::ExternalPaths, window, cx| {
                 this.dropped(dropped.paths(), window, cx)
             }))
-            // Single-key shortcuts only when no text field has the keyboard,
-            // so typing never splits a clip or starts playback.
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if !this.focus_handle.is_focused(window) {
-                    return;
-                }
-                let keystroke = &event.keystroke;
-                let modifiers = keystroke.modifiers;
-                if modifiers.platform || modifiers.control || modifiers.alt {
-                    return;
-                }
-                let step = if modifiers.shift { 0.1 } else { 1.0 };
-                let handled = match keystroke.key.as_str() {
-                    "space" => {
-                        this.with_project(cx, |project, cx| project.toggle_play(cx));
-                        true
-                    }
-                    "s" => {
-                        this.with_project(cx, |project, cx| project.split_at_playhead(cx));
-                        true
-                    }
-                    "backspace" | "delete" => {
-                        this.with_project(cx, |project, cx| project.delete_selected(cx));
-                        true
-                    }
-                    "f" => {
-                        this.with_project(cx, |project, cx| project.freeze_frame(cx));
-                        true
-                    }
-                    "up" | "down" => {
-                        let forward = keystroke.key == "down";
-                        this.with_project(cx, |project, cx| project.seek_cut(forward, cx));
-                        true
-                    }
-                    "home" => {
-                        this.with_project(cx, |project, cx| project.seek(0.0, cx));
-                        true
-                    }
-                    "end" => {
-                        this.with_project(cx, |project, cx| project.seek(project.duration(), cx));
-                        true
-                    }
-                    "escape" if this.shortcuts_open => {
-                        this.shortcuts_open = false;
-                        cx.notify();
-                        true
-                    }
-                    "escape" => {
-                        this.with_project(cx, |project, cx| project.clear_selection(cx));
-                        true
-                    }
-                    "left" => {
-                        this.with_project(cx, |project, cx| project.seek(project.playhead - step, cx));
-                        true
-                    }
-                    "right" => {
-                        this.with_project(cx, |project, cx| project.seek(project.playhead + step, cx));
-                        true
-                    }
-                    "?" | "/" => {
-                        this.shortcuts_open = true;
-                        cx.notify();
-                        true
-                    }
-                    _ => false,
-                };
-                if handled {
-                    cx.stop_propagation();
-                }
-            }))
+            .on_key_down(cx.listener(Self::key))
             .flex()
             .flex_col()
             .size_full()
@@ -974,14 +1034,17 @@ impl Render for Shell {
             .bg(colors.gutter)
             .text_color(colors.foreground)
             .relative()
-            .child(top_bar)
+            .when(!fullscreen, |this| this.child(top_bar))
             .child(match home {
                 Some(home) => home,
+                None if fullscreen => {
+                    div().flex_1().min_h_0().bg(gpui::black()).child(self.preview.clone()).into_any_element()
+                }
                 None => div().flex_1().min_h_0().px_1p5().pb_1p5().child(self.workspace.clone()).into_any_element(),
             })
             .when_some(self.toast.clone(), |this, text| {
                 this.child(
-                    div().absolute().bottom(px(18.)).left_0().w_full().flex().justify_center().child(
+                    div().absolute().bottom(px(toast_bottom)).left_0().w_full().flex().justify_center().child(
                         div()
                             .max_w(px(640.))
                             .px_4()
@@ -996,7 +1059,23 @@ impl Render for Shell {
                     ),
                 )
             })
+            .children(recorder)
             .when_some(export_dialog, |this, dialog| this.child(dialog))
             .when_some(shortcuts, |this, dialog| this.child(dialog))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_urls_become_paths() {
+        let path = |url| path_from_url(url).map(|path| path.to_string_lossy().into_owned());
+        assert_eq!(path("file:///Users/a%20b/x.opencut").as_deref(), Some("/Users/a b/x.opencut"));
+        assert_eq!(path("file:///f%C3%A9rias.mp4").as_deref(), Some("/férias.mp4"));
+        // A bare percent sign, also before a letter of several bytes.
+        assert_eq!(path("file:///100%é%").as_deref(), Some("/100%é%"));
+        assert_eq!(path("https://example.com"), None);
     }
 }

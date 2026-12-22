@@ -123,7 +123,8 @@ impl VideoTrack {
     }
 
     /// Puts other media in a clip, keeping its place, trim, look, sound
-    /// settings and transitions. It only gets shorter if the new media is.
+    /// settings and transitions, but not its measured loudness. It only
+    /// gets shorter if the new media is.
     /// False if the media doesn't suit the track.
     pub fn replace_media(&mut self, id: ClipId, media: MediaId) -> bool {
         let Some(info) = self.asset(media).map(|asset| asset.info.clone()) else {
@@ -153,12 +154,18 @@ impl VideoTrack {
         };
         if let Some((lane, index)) = self.lane_position(id) {
             let clip = &mut self.lanes[lane].clips[index];
+            if clip.media != media {
+                clip.sound = unmeasured(clip.sound);
+            }
             clip.media = media;
             fit(&mut clip.source_start, &mut clip.duration, clip.speed, clip.frozen);
             clip.reversed &= !info.still;
             clip.fade_in = clip.fade_in.min(clip.duration / 2.0);
             clip.fade_out = clip.fade_out.min(clip.duration / 2.0);
         } else if let Some(clip) = self.clips.iter_mut().find(|clip| clip.id == id) {
+            if clip.media != media {
+                clip.sound = unmeasured(clip.sound);
+            }
             clip.media = media;
             fit(&mut clip.source_start, &mut clip.duration, clip.speed, clip.frozen);
             clip.reversed &= !info.still;
@@ -296,6 +303,11 @@ impl VideoTrack {
     }
 }
 
+/// The same sound without the evening-out measured on other media.
+fn unmeasured(sound: Sound) -> Sound {
+    Sound { normalize: false, normalize_gain: 1.0, ..sound }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tracks::tests::{info, track};
@@ -377,6 +389,12 @@ mod tests {
         let clip = track.placed().next().unwrap().clip.clone();
         assert_eq!((clip.source_start, clip.duration), (0.0, 2.0));
         assert!(!track.replace_media(b, sound), "a picture doesn't become sound");
+        // Loudness measured on one file says nothing about another.
+        track.set_sound(b, Sound { pan: 0.5, normalize: true, normalize_gain: 3.0, ..Sound::default() });
+        let same = track.placed().nth(1).unwrap().clip.media;
+        assert!(track.replace_media(b, same) && track.sound(b).unwrap().normalize);
+        assert!(track.replace_media(b, long));
+        assert_eq!(track.sound(b), Some(Sound { pan: 0.5, ..Sound::default() }));
     }
 
     #[test]
@@ -432,6 +450,45 @@ mod tests {
         assert_eq!(shown(&track, 1.0).clip_time, 0.0);
         track.set_effects(a, vec![Effect::new(EffectKind::Grain)]);
         assert_eq!(shown(&track, 1.0).clip_time, 1.0);
+    }
+
+    #[test]
+    fn a_split_goes_on_with_effects_and_loops() {
+        use crate::animation::LoopKind;
+        let (mut track, media, [a, ..]) = track();
+        let over = track.add_to_lane(LaneKind::Video, media, 0.0).unwrap();
+        let swing = Animations { repeat: Some(Animation { kind: LoopKind::Swing, duration: 1.7 }), ..Default::default() };
+        for id in [a, over] {
+            track.set_effects(id, vec![Effect::new(EffectKind::Glitch)]);
+            track.set_animations(id, swing);
+        }
+        let at = |track: &VideoTrack, time: f64| {
+            [shown(track, time), track.overlays(time)[0].source.clone()].map(|s| (s.clip_time, s.look.rotation))
+        };
+        let times = [0.5, 1.1, 1.6, 2.5, 3.3];
+        let same = |track: &VideoTrack, before: &VideoTrack| {
+            times.into_iter().all(|time| {
+                at(track, time).iter().zip(at(before, time)).all(|(a, b)| {
+                    (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-3
+                })
+            })
+        };
+        let before = track.clone();
+        // Twice, so the third piece counts what both before it took.
+        for cut in [1.0, 2.0] {
+            track.split_at(cut).unwrap();
+            let clip = track.lanes()[0].clips.iter().find(|c| c.start < cut && cut < c.end()).unwrap().id;
+            track.split_lane_clip(clip, cut).unwrap();
+        }
+        assert!(same(&track, &before));
+        // It goes along to another track.
+        let last = track.lanes()[0].clips[2].id;
+        assert!(track.lane_to_main(last, 0.0));
+        assert_eq!(track.placed().find(|p| p.clip.id == last).unwrap().clip.phase, 2.0);
+        // A freeze goes on from the moment it holds.
+        let mut frozen = before.clone();
+        frozen.freeze_at(1.5, 1.0).unwrap();
+        assert!((shown(&frozen, 1.75).clip_time - 1.75).abs() < 1e-9);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, Div, ElementId, FontWeight, Hsla, IntoElement,
-    MouseButton, Render, SharedString, Stateful, Svg, Window, deferred, div, prelude::*, px, svg,
+    MouseButton, Render, SharedString, Stateful, Svg, Window, canvas, deferred, div, prelude::*, px, svg,
 };
 
 use crate::assets::Icon;
@@ -29,6 +29,10 @@ impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let theme = *window.theme();
         let colors = theme.colors;
+        // Not over a menu that opened meanwhile.
+        if window.context_stack().iter().any(|context| context.contains(super::POPOVER_CONTEXT)) {
+            return div();
+        }
         div()
             .font_family(crate::assets::FONT)
             .flex()
@@ -174,7 +178,7 @@ pub(crate) fn menu_item(
             Some(icon) => icon_view(icon, 14., colors.muted_foreground).into_any_element(),
             None => div().w(px(14.)).into_any_element(),
         })
-        .child(div().flex_1().truncate().child(label.into()))
+        .child(one_line(label).flex_1())
         .when_some(keys, |this, keys| this.child(div().text_color(colors.muted_foreground).child(keys)))
 }
 
@@ -182,7 +186,64 @@ pub(crate) fn menu_line(window: &Window) -> Div {
     div().h(px(1.)).my_1().bg(window.theme().colors.border)
 }
 
-/// A window over the app; `close` runs on a click outside it.
+/// Text that ends in "…" when there is no room for all of it. GPUI's
+/// `truncate` can't be used: inside flex boxes it is measured several times,
+/// each one spoiling the font of what comes after the cut.
+pub(crate) fn one_line(text: impl Into<SharedString>) -> Div {
+    let text: SharedString = text.into();
+    let text = if text.contains('\n') { text.replace('\n', " ").into() } else { text };
+    let shown = text.clone();
+    div().relative().min_w_0().overflow_hidden().whitespace_nowrap().child(div().invisible().child(text)).child(
+        canvas(
+            // Not while painting: popovers have lost their font by then.
+            move |bounds, window, cx| {
+                let style = window.text_style();
+                let rem = window.rem_size();
+                let size = style.font_size.to_pixels(rem);
+                let system = window.text_system().clone();
+                let mut runs = vec![style.to_run(shown.len())];
+                let mut line = system.shape_line(shown.clone(), size, &runs, None);
+                if line.width > bounds.size.width + px(1.) {
+                    let mut wrapper = cx.text_system().line_wrapper(style.font(), size);
+                    let cut = wrapper.truncate_line(shown, bounds.size.width, "…", &mut runs);
+                    line = system.shape_line(cut, size, &runs, None);
+                }
+                (line, style.line_height.to_pixels(size.into(), rem))
+            },
+            |bounds, (line, height), window, cx| {
+                let _ = line.paint(bounds.origin, height, window, cx);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
+}
+
+/// A setting that is on or off: its name, and a switch at the right.
+pub(crate) fn switch_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    window: &Window,
+    toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        .h(px(24.))
+        .text_xs()
+        .child(div().text_color(window.theme().colors.muted_foreground).child(label.into()))
+        .child(switch(id, on, window, toggle))
+}
+
+/// A window over the app; `close` runs on a click outside it. Drawn last
+/// of all, so any panel can open one, but dropdowns and color pickers (and
+/// anything else `deferred`) can't be inside it.
 pub(crate) fn modal(
     id: &'static str,
     width: f32,
@@ -191,51 +252,65 @@ pub(crate) fn modal(
     window: &Window,
     close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    deferred(dialog(id, width, 0., title, content, window, close)).with_priority(2).into_any_element()
+}
+
+/// `modal` for the window itself, as its last child: dropdowns work in it.
+///
+/// `room` is how much taller it may get, so that it grows downwards without
+/// moving.
+pub(crate) fn dialog(
+    id: &'static str,
+    width: f32,
+    room: f32,
+    title: impl Into<SharedString>,
+    content: impl IntoElement,
+    window: &Window,
+    close: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
     let colors = window.theme().colors;
     let close = Rc::new(close);
     let outside = close.clone();
-    deferred(
-        div()
-            .id(id)
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::black().opacity(0.55))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| outside(window, cx))
-            .child(
-                div()
-                    .id("modal-card")
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .w(px(width))
-                    .max_h(window.viewport_size().height - px(48.))
-                    .overflow_y_scroll()
-                    .p_5()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.popover)
-                    .text_color(colors.popover_foreground)
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.into()))
-                            .child(
-                                super::Button::icon("modal-close", Icon::X, "Close")
-                                    .on_click(move |_, window, cx| close(window, cx)),
-                            ),
-                    )
-                    .child(content),
-            ),
-    )
-    .with_priority(2)
-    .into_any_element()
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::black().opacity(0.55))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| outside(window, cx))
+        .child(
+            div()
+                .id("modal-card")
+                .flex()
+                .flex_col()
+                .gap_4()
+                .w(px(width))
+                .mb(px(room))
+                .max_h(window.viewport_size().height - px(48.))
+                .overflow_y_scroll()
+                .p_5()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.popover)
+                .text_color(colors.popover_foreground)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.into()))
+                        .child(
+                            super::Button::icon("modal-close", Icon::X, "Close")
+                                .on_click(move |_, window, cx| close(window, cx)),
+                        ),
+                )
+                .child(content),
+        )
+        .into_any_element()
 }

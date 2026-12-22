@@ -28,8 +28,14 @@ pub(crate) fn noise_profile(source: &AudioSource, rate: u32) -> Option<Vec<f32>>
     let size = window_size(rate);
     let (fft, window) = (Fft::new(size), hann(size));
     let mut decoder = media::AudioDecoder::open(&source.path, rate).ok()?;
-    let begin = (source.source_start - source.clip_offset * source.speed).max(0.0);
     let length = source.clip_length * source.speed;
+    let before = source.clip_offset * source.speed;
+    let begin = if source.reversed {
+        source.source_start + before - length
+    } else {
+        source.source_start - before
+    };
+    let begin = begin.max(0.0);
     let pieces = ((length / PIECE).ceil() as usize).clamp(1, PIECES);
     let samples_wanted = (length.min(PIECE) * f64::from(rate)) as usize * 2;
 
@@ -198,7 +204,10 @@ mod tests {
             source_start: 0.0,
             duration: seconds,
             volume: 1.0,
+            volume_keys: Default::default(),
+            master: 1.0,
             speed: 1.0,
+            reversed: false,
             fade_in: 0.0,
             fade_out: 0.0,
             clip_offset: 0.0,

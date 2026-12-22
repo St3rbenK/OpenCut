@@ -14,7 +14,6 @@ use editor::mixer::TrackAudio;
 use editor::video_track::AudioSource;
 
 // The sound card's other direction: voice-overs. Its UI comes separately.
-#[allow(dead_code)]
 #[path = "recorder.rs"]
 pub(crate) mod recorder;
 
@@ -73,7 +72,6 @@ impl AudioPlayer {
 
     /// The left and right peak levels (0..1) of what is being heard now,
     /// for a meter: up at once, then falling smoothly. Zero when silent.
-    #[allow(dead_code)]
     pub(crate) fn levels(&self) -> (f32, f32) {
         let level = |side: &AtomicU32| f32::from_bits(side.load(Ordering::Relaxed));
         let (left, right) = (level(&self.shared.levels[0]), level(&self.shared.levels[1]));

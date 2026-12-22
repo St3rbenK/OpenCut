@@ -177,7 +177,9 @@ impl TextAnimation {
         [(self.enter, done(t, enter), false), (self.exit, done(length - t, exit), true)]
     }
 
-    pub(crate) fn pose(&self, t: f32, length: f32, em: f32, height: f32) -> Pose {
+    /// Where the item is `t` seconds in; its loop had already run for `phase`
+    /// seconds at its start.
+    pub(crate) fn pose(&self, t: f32, phase: f32, length: f32, em: f32, height: f32) -> Pose {
         let mut pose = Pose { dx: 0.0, dy: 0.0, scale: 1.0, opacity: 1.0, blur: 0.0 };
         for (motion, p, leaving) in self.under_way(t, length) {
             if p >= 1.0 {
@@ -208,7 +210,7 @@ impl TextAnimation {
                 pose.opacity *= quick;
             }
         }
-        let turn = TAU * t / self.repeat_length.max(MIN_MOTION);
+        let turn = TAU * (t + phase) / self.repeat_length.max(MIN_MOTION);
         match self.repeat {
             TextLoop::None | TextLoop::Wave => {}
             TextLoop::Pulse => pose.scale *= 1.0 + 0.06 * turn.sin(),
@@ -226,6 +228,7 @@ impl TextAnimation {
     pub(crate) fn piece_pose(
         &self,
         t: f32,
+        phase: f32,
         length: f32,
         em: f32,
         word: (usize, usize),
@@ -246,7 +249,7 @@ impl TextAnimation {
             }
         }
         if self.repeat == TextLoop::Wave {
-            let turn = t / self.repeat_length.max(MIN_MOTION) - letter.0 as f32 * 0.08;
+            let turn = (t + phase) / self.repeat_length.max(MIN_MOTION) - letter.0 as f32 * 0.08;
             pose.dy += em * 0.12 * (TAU * turn).sin();
         }
         pose
@@ -262,7 +265,7 @@ mod tests {
         let rest = Pose { dx: 0.0, dy: 0.0, scale: 1.0, opacity: 1.0, blur: 0.0 };
         for motion in TextMotion::ALL.into_iter().skip(1) {
             let animation = TextAnimation { enter: motion, exit: motion, ..Default::default() };
-            let at = |t| (animation.pose(t, 4.0, 40.0, 1000.0), animation.piece_pose(t, 4.0, 40.0, (1, 3), (4, 9)));
+            let at = |t| (animation.pose(t, 0.0, 4.0, 40.0, 1000.0), animation.piece_pose(t, 0.0, 4.0, 40.0, (1, 3), (4, 9)));
             assert_eq!(at(2.0), (rest, PiecePose::REST), "{motion:?}");
             for edge in [0.0, 4.0] {
                 let (whole, piece) = at(edge);
@@ -280,14 +283,14 @@ mod tests {
             exit_length: 2.0,
             ..Default::default()
         };
-        assert!(animation.pose(0.5, 1.0, 40.0, 1000.0).opacity > 0.99);
+        assert!(animation.pose(0.5, 0.0, 1.0, 40.0, 1000.0).opacity > 0.99);
     }
 
     #[test]
     fn loops_repeat_exactly() {
         for repeat in TextLoop::ALL {
             let animation = TextAnimation { repeat, repeat_length: 0.5, ..Default::default() };
-            let (a, b) = (animation.pose(0.1, 9.0, 40.0, 1000.0), animation.pose(1.1, 9.0, 40.0, 1000.0));
+            let (a, b) = (animation.pose(0.1, 0.0, 9.0, 40.0, 1000.0), animation.pose(0.1, 1.0, 9.0, 40.0, 1000.0));
             assert!((a.dx - b.dx).abs() < 0.01 && (a.scale - b.scale).abs() < 0.01);
         }
     }

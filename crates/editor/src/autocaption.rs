@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
+use crate::captions::{CueText, WordTiming};
 use crate::mixer::TrackAudio;
 use crate::video_track::AudioSource;
 
@@ -165,11 +166,15 @@ fn model_path(model: &Model) -> PathBuf {
     models_dir().join(model.file)
 }
 
+/// Start, end and text, in seconds.
+pub type Cue = (f64, f64, CueText);
+
 pub enum Event {
     Downloading(f32),
     Reading,
     Transcribing(f32),
-    Done(Vec<(f64, f64, String)>),
+    /// Start, end and words, timed from the start of what was heard.
+    Done(Vec<Cue>),
     Failed(String),
 }
 
@@ -222,7 +227,7 @@ fn run(
     language: Language,
     cancel: &Arc<AtomicBool>,
     events: &flume::Sender<Event>,
-) -> Result<Vec<(f64, f64, String)>, String> {
+) -> Result<Vec<Cue>, String> {
     if !plan.iter().any(|segment| segment.has_audio) {
         return Err("No sound on the timeline to transcribe".into());
     }
@@ -236,8 +241,64 @@ fn run(
     }
 
     let _ = events.send(Event::Reading);
-    let samples = timeline_audio(plan, duration, cancel)?;
-    transcribe(&path, &samples, language, cancel, events)
+    let mut parts = Vec::new();
+    for (plan, part) in listening_parts(plan, duration) {
+        parts.push((timeline_audio(plan, part.duration, cancel)?, part));
+    }
+    transcribe(&path, &parts, language, cancel, events)
+}
+
+/// A stretch to transcribe by itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Part {
+    /// Where it is on the timeline, from the start of the plan.
+    start: f64,
+    duration: f64,
+    /// It is listened to forwards, but plays backwards.
+    reversed: bool,
+}
+
+impl Part {
+    /// A cue heard in this part, where it is on the timeline. Words said
+    /// backwards don't follow the text, so those timings are left out: a
+    /// highlight runs through the text the way it is read.
+    fn place(&self, (start, end, text): Cue) -> Cue {
+        if self.reversed {
+            let start = start.min(self.duration);
+            let after = (self.duration - end).max(0.0);
+            (self.start + after, self.start + self.duration - start, CueText::from(text.text))
+        } else {
+            (self.start + start, self.start + end, text)
+        }
+    }
+}
+
+/// Everything that plays forwards, mixed, then each reversed clip alone and
+/// turned around: nobody understands speech backwards.
+fn listening_parts(plan: Vec<AudioSource>, duration: f64) -> Vec<(Vec<AudioSource>, Part)> {
+    let (backward, forward): (Vec<_>, Vec<_>) = plan.into_iter().partition(|source| source.reversed);
+    let mut parts = Vec::new();
+    if forward.iter().any(|source| source.has_audio) {
+        parts.push((forward, Part { start: 0.0, duration, reversed: false }));
+    }
+    for source in backward.into_iter().filter(|source| source.has_audio) {
+        let part = Part { start: source.start, duration: source.duration, reversed: true };
+        let turned = AudioSource {
+            start: 0.0,
+            source_start: (source.source_start - source.duration * source.speed).max(0.0),
+            reversed: false,
+            volume: 1.0,
+            volume_keys: Default::default(),
+            fade_in: 0.0,
+            fade_out: 0.0,
+            clip_offset: 0.0,
+            clip_length: source.duration,
+            duck: false,
+            ..source
+        };
+        parts.push((vec![turned], part));
+    }
+    parts
 }
 
 fn download(
@@ -314,16 +375,41 @@ fn timeline_audio(plan: Vec<AudioSource>, duration: f64, cancel: &AtomicBool) ->
 
 fn transcribe(
     model: &std::path::Path,
-    samples: &[f32],
+    parts: &[(Vec<f32>, Part)],
     language: Language,
     cancel: &Arc<AtomicBool>,
     events: &flume::Sender<Event>,
-) -> Result<Vec<(f64, f64, String)>, String> {
+) -> Result<Vec<Cue>, String> {
     let context = WhisperContext::new_with_params(
         model,
         WhisperContextParameters::default(),
     )
     .map_err(|error| format!("Could not load the speech model: {error}"))?;
+    let total = parts.iter().map(|(samples, _)| samples.len()).sum::<usize>().max(1) as f32;
+    let mut cues = Vec::new();
+    let mut before = 0.0;
+    for (samples, part) in parts {
+        let share = samples.len() as f32 / total;
+        let progress = events.clone();
+        let progress = move |fraction: f32| {
+            let _ = progress.send(Event::Transcribing(before + fraction * share));
+        };
+        let heard = listen(&context, samples, language, cancel, progress)?;
+        cues.extend(heard.into_iter().map(|cue| part.place(cue)));
+        before += share;
+    }
+    cues.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(cues)
+}
+
+/// The cues in one stretch of sound, timed from its start.
+fn listen(
+    context: &WhisperContext,
+    samples: &[f32],
+    language: Language,
+    cancel: &Arc<AtomicBool>,
+    progress: impl Fn(f32) + 'static,
+) -> Result<Vec<Cue>, String> {
     let mut state = context
         .create_state()
         .map_err(|error| format!("Could not start speech recognition: {error}"))?;
@@ -342,10 +428,8 @@ fn transcribe(
     params.set_token_timestamps(true);
     params.set_max_len(MAX_CAPTION_CHARS);
     params.set_split_on_word(true);
-    let progress = events.clone();
-    params.set_progress_callback_safe(move |percent: i32| {
-        let _ = progress.send(Event::Transcribing(percent as f32 / 100.0));
-    });
+    progress(0.0);
+    params.set_progress_callback_safe(move |percent: i32| progress(percent as f32 / 100.0));
     // whisper.cpp asks this between steps; `true` stops it. (Registered by
     // hand: whisper-rs 0.16's safe wrapper calls the closure through the
     // wrong type and aborts at random.)
@@ -359,7 +443,6 @@ fn transcribe(
         params.set_abort_callback_user_data(Arc::as_ptr(cancel) as *mut std::ffi::c_void);
     }
 
-    let _ = events.send(Event::Transcribing(0.0));
     state
         .full(params, samples)
         .map_err(|error| {
@@ -382,14 +465,110 @@ fn transcribe(
         // Timestamps are in hundredths of a second.
         let start = segment.start_timestamp() as f64 / 100.0;
         let end = (segment.end_timestamp() as f64 / 100.0).max(start + 0.3);
-        cues.push((start, end, text));
+        // Whisper's own marks, like the times, are the tokens from here on.
+        let tokens: Vec<_> = (0..segment.n_tokens())
+            .filter_map(|index| segment.get_token(index))
+            .filter(|token| token.token_id() < context.token_eot())
+            .filter_map(|token| {
+                let data = token.token_data();
+                Some((token.to_bytes().ok()?.to_vec(), data.t0 as f64 / 100.0, data.t1 as f64 / 100.0))
+            })
+            .collect();
+        let words = word_timings(&text, &tokens, (start, end));
+        cues.push((start, end, CueText { text, words }));
     }
     Ok(cues)
+}
+
+/// When each word of `text` is said, from the start of its cue, given the
+/// pieces of it whisper heard and when. Empty if that isn't known.
+fn word_timings(text: &str, tokens: &[(Vec<u8>, f64, f64)], (start, end): (f64, f64)) -> Vec<WordTiming> {
+    // A piece can end inside a letter, so they are only text together.
+    let whole = tokens.iter().flat_map(|(bytes, ..)| bytes.iter().copied()).collect::<Vec<u8>>();
+    let Ok(whole) = String::from_utf8(whole) else {
+        return Vec::new();
+    };
+    if whole.trim() != text || tokens.iter().any(|(_, from, to)| *from < 0.0 || to < from) {
+        return Vec::new();
+    }
+    let mut words = Vec::new();
+    let mut said = 0.0f64;
+    for word in whole.split_whitespace() {
+        let from = word.as_ptr() as usize - whole.as_ptr() as usize;
+        let range = from..from + word.len();
+        let mut at = 0;
+        let mut pieces = tokens.iter().filter(|(bytes, ..)| {
+            let piece = at..at + bytes.len();
+            at = piece.end;
+            piece.start < range.end && piece.end > range.start
+        });
+        let Some(first) = pieces.next() else {
+            return Vec::new();
+        };
+        let last = pieces.last().unwrap_or(first);
+        // Never before the word before it, nor outside the cue.
+        let inside = |time: f64| (time - start).clamp(said, (end - start).max(said));
+        let timing = WordTiming { start: inside(first.1), end: inside(last.2) };
+        said = timing.start;
+        words.push(WordTiming { end: timing.end.max(timing.start), ..timing });
+    }
+    // All at one moment: whisper didn't time them.
+    let timed = words.last().is_some_and(|last| last.end > words[0].start);
+    if timed { words } else { Vec::new() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_are_timed_by_their_pieces() {
+        let piece = |text: &str, from: f64, to: f64| (text.as_bytes().to_vec(), from, to);
+        let (first, second) = "ç".split_at(0).1.as_bytes().split_at(1);
+        let tokens = [
+            piece(" Can", 2.0, 2.3),
+            (first.to_vec(), 2.3, 2.4),
+            (second.to_vec(), 2.4, 2.4),
+            piece("ões", 2.4, 2.6),
+            piece(" do", 2.7, 2.9),
+            piece(" mar", 2.8, 3.4),
+            piece(".", 3.4, 3.9),
+        ];
+        let words = word_timings("Canções do mar.", &tokens, (2.0, 3.5));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let expected = [(0.0, 0.6), (0.7, 0.9), (0.8, 1.5)];
+        assert_eq!(words.len(), 3);
+        assert!(words.iter().zip(expected).all(|(w, e)| near(w.start, e.0) && near(w.end, e.1)), "{words:?}");
+        // Not what the cue says, or no times: better none.
+        assert!(word_timings("Something else", &tokens, (2.0, 3.5)).is_empty());
+        assert!(word_timings("a b", &[piece("a", -0.01, -0.01), piece(" b", -0.01, -0.01)], (0.0, 1.0)).is_empty());
+        assert!(word_timings("a b", &[piece("a", 1.0, 1.0), piece(" b", 1.0, 1.0)], (1.0, 1.3)).is_empty());
+    }
+
+    #[test]
+    fn reversed_clips_are_listened_to_forwards() {
+        use crate::video_track::{LaneKind, VideoTrack};
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/tests/fixtures/rgb-3s.mp4");
+        let mut video = VideoTrack::default();
+        let media = video.add_media(path.clone(), media::probe(&path).unwrap());
+        video.append(media);
+        let clip = video.add_to_lane(LaneKind::Audio, media, 1.0).unwrap();
+        video.trim_lane_clip(clip, crate::captions::Edge::Start, 1.0);
+        video.set_speed(clip, 2.0);
+        video.set_reversed(clip, true);
+        let (_, placed) = video.lane_clip(clip).unwrap();
+        let (start, length, media_start) = (placed.start, placed.duration, placed.source_start);
+        let parts = listening_parts(video.audio_plan(0.0), video.duration());
+        let [(forward, all), (turned, part)] = &parts[..] else { panic!("{}", parts.len()) };
+        assert!(forward.iter().all(|source| !source.reversed) && !all.reversed);
+        assert!((turned[0].source_start - media_start).abs() < 1e-9 && !turned[0].reversed);
+        assert_eq!((turned[0].start, part.start, part.duration), (0.0, start, length));
+        // Said 0.2 to 0.5 s from the stretch's start: heard that long before its end.
+        let words = vec![WordTiming { start: 0.0, end: 0.3 }];
+        let (from, to, text) = part.place((0.2, 0.5, CueText { text: "hi".into(), words }));
+        assert!((from - (start + length - 0.5)).abs() < 1e-9 && (to - (start + length - 0.2)).abs() < 1e-9);
+        assert!(text.words.is_empty() && text.text == "hi");
+    }
 
     /// Downloads the fast model (82 MB) and transcribes a speech clip, so
     /// it only runs on request:
@@ -409,7 +588,10 @@ mod tests {
             source_start: 0.0,
             duration,
             volume: 1.0,
+            volume_keys: Default::default(),
+            master: 1.0,
             speed: 1.0,
+            reversed: false,
             fade_in: 0.0,
             fade_out: 0.0,
             clip_offset: 0.0,
@@ -437,7 +619,7 @@ mod tests {
             }
         };
         for (start, end, text) in &cues {
-            eprintln!("{start:6.2} → {end:6.2}  {text}");
+            eprintln!("{start:6.2} → {end:6.2}  {text:?}");
         }
         assert!(!cues.is_empty());
         let all = cues.iter().map(|(_, _, text)| text.to_lowercase()).collect::<Vec<_>>().join(" ");
@@ -482,7 +664,7 @@ mod tests {
         };
         let cues: Vec<_> = cues.into_iter().map(|(a, b, t)| (a + plan.start, b + plan.start, t)).collect();
         for (start, end, text) in &cues {
-            eprintln!("{start:6.2} → {end:6.2}  {text}");
+            eprintln!("{start:6.2} → {end:6.2}  {text:?}");
         }
         assert!(cues[0].0 >= 3.0, "captions start where the track does");
         let all = cues.iter().map(|c| c.2.to_lowercase()).collect::<Vec<_>>().join(" ");

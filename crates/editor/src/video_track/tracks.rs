@@ -13,7 +13,7 @@ pub enum TrackId {
 }
 
 /// What the main track has besides its clips.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MainTrack {
     /// Neither drawn nor heard.
@@ -23,6 +23,14 @@ pub struct MainTrack {
     pub locked: bool,
     /// Empty until the user names it.
     pub name: String,
+    /// Laid over the volume of each of its clips.
+    pub volume: f32,
+}
+
+impl Default for MainTrack {
+    fn default() -> Self {
+        Self { hidden: false, muted: false, locked: false, name: String::new(), volume: 1.0 }
+    }
 }
 
 /// Where to put a clip that changes lanes.
@@ -78,6 +86,27 @@ impl VideoTrack {
         }
     }
 
+    /// A lane's volume (0 to `MAX_VOLUME`), on top of its clips' own.
+    pub fn set_lane_volume(&mut self, lane: LaneId, volume: f32) {
+        if let Some(lane) = self.lane_mut(lane) {
+            lane.volume = volume.clamp(0.0, MAX_VOLUME);
+        }
+    }
+
+    /// The main track's volume, read as `main_track().volume`.
+    pub fn set_main_volume(&mut self, volume: f32) {
+        self.main.volume = volume.clamp(0.0, MAX_VOLUME);
+    }
+
+    /// The volume of everything together.
+    pub fn master_volume(&self) -> f32 {
+        self.master_volume
+    }
+
+    pub fn set_master_volume(&mut self, volume: f32) {
+        self.master_volume = volume.clamp(0.0, MAX_VOLUME);
+    }
+
     /// Names a track; an empty name goes back to the default one.
     pub fn rename_track(&mut self, track: TrackId, name: &str) {
         let name = name.trim().to_string();
@@ -125,7 +154,7 @@ impl VideoTrack {
         target: LaneTarget,
         clip: ClipId,
         span: (f64, f64),
-        sounds: (bool, bool),
+        sounds: LaneSound,
     ) -> Option<LaneId> {
         let index = match target {
             LaneTarget::New(index) => index.min(self.lanes.len()),
@@ -146,9 +175,18 @@ impl VideoTrack {
             }
         };
         let id = self.next_id();
-        let (muted, duck) = sounds;
-        let lane =
-            Lane { id, kind, muted, duck, hidden: false, locked: false, name: String::new(), clips: Vec::new() };
+        let (muted, duck, volume) = sounds;
+        let lane = Lane {
+            id,
+            kind,
+            muted,
+            duck,
+            hidden: false,
+            locked: false,
+            name: String::new(),
+            volume,
+            clips: Vec::new(),
+        };
         self.lanes.insert(index, lane);
         Some(id)
     }
@@ -168,7 +206,7 @@ impl VideoTrack {
             return false;
         };
         let start = start.max(0.0);
-        let (kind, sounds, clip) = (lane.kind, (lane.muted, lane.duck), LaneClip { start, ..clip.clone() });
+        let (kind, sounds, clip) = (lane.kind, lane.sounds(), LaneClip { start, ..clip.clone() });
         let Some(lane) = self.landing(kind, target, id, (start, clip.end()), sounds) else {
             return false;
         };
@@ -203,7 +241,7 @@ impl VideoTrack {
         let Some(fitted) = self.fitted(clip.media, &clip.look) else {
             return false;
         };
-        let sounds = (self.main.muted, false);
+        let sounds = (self.main.muted, false, self.main.volume);
         let Some(lane) =
             self.landing(LaneKind::Video, target, id, (start, start + clip.duration), sounds)
         else {
@@ -224,6 +262,7 @@ impl VideoTrack {
             effects: clip.effects,
             animations: clip.animations,
             keyframes: clip.keyframes,
+            phase: clip.phase,
             ..LaneClip::new(id, clip.media, start, clip.duration)
         };
         if clip.fit == FitMode::Fill {
@@ -282,6 +321,7 @@ impl VideoTrack {
                 keyframes,
                 background: Background::Black,
                 sound: clip.sound,
+                phase: clip.phase,
             },
         );
         true
@@ -358,6 +398,47 @@ pub(super) mod tests {
         track.detach_audio(a).unwrap();
         assert!(track.main_to_lane(b, LaneTarget::New(0), 0.0));
         assert_eq!(heard(&track), 0);
+    }
+
+    #[test]
+    fn track_and_master_volumes_multiply() {
+        let (mut track, media, _) = track();
+        let music = track.add_to_lane(LaneKind::Audio, media, 0.0).unwrap();
+        let lane = lane_of(&track, music);
+        track.set_volume(music, 0.5);
+        let before = track.clone();
+        track.set_lane_volume(lane, 0.5);
+        track.set_main_volume(9.0);
+        assert!(!track.content_eq(&before), "undo sees it");
+        track.set_master_volume(0.4);
+        assert_eq!((track.lanes()[0].volume, track.main_track().volume, track.master_volume()), (0.5, 2.0, 0.4));
+        let volumes = |track: &VideoTrack| track.audio_plan(0.0).iter().map(|s| s.volume).collect::<Vec<_>>();
+        let near = |got: Vec<f32>, wanted: [f32; 4]| got.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6);
+        assert!(near(volumes(&track), [0.8, 0.8, 0.8, 0.1]), "{:?}", volumes(&track));
+        // Keyframes too.
+        track.add_keyframe(music, crate::keyframes::Property::Volume, 1.0);
+        let plan = track.audio_plan(0.0);
+        assert!((plan[3].volume_keys.value_at(2.0).unwrap() - 0.1).abs() < 1e-6);
+        // Transcription hears the tracks as recorded.
+        let heard = track.transcription_plan(CaptionSource::All).unwrap().sources;
+        assert!(near(heard.iter().map(|s| s.volume).collect(), [1.0, 1.0, 1.0, 0.5]));
+        let heard = track.transcription_plan(CaptionSource::Lane(lane)).unwrap().sources;
+        assert_eq!(heard[0].volume, 1.0);
+        track.set_master_volume(0.0);
+        assert!(track.audio_plan(0.0).iter().all(|s| !s.has_audio));
+        assert!(track.transcription_plan(CaptionSource::All).unwrap().sources.iter().all(|s| s.has_audio));
+    }
+
+    #[test]
+    fn moved_sound_stays_as_loud() {
+        let (mut track, media, [a, b, _]) = track();
+        track.set_main_volume(0.5);
+        let sound = track.detach_audio(a).unwrap();
+        assert_eq!(track.lane_clip(sound).unwrap().0.volume, 0.5);
+        assert!(track.main_to_lane(b, LaneTarget::New(0), 30.0));
+        assert_eq!(track.lane_clip(b).unwrap().0.volume, 0.5);
+        let plain = track.add_to_lane(LaneKind::Audio, media, 0.0).unwrap();
+        assert_eq!(track.lane_clip(plain).unwrap().0.volume, 1.0);
     }
 
     #[test]

@@ -1,89 +1,149 @@
-use gpui::{
-    Context, Entity, ObjectFit, PathPromptOptions, Window, div, img, prelude::*, px,
-};
+//! Left panel: everything that can be put into the edit, a tab per kind.
 
-use crate::autocaption::Quality;
-use crate::captions::{format_timestamp, srt};
-use crate::components::{Button, ButtonSize, ButtonVariant, Label, Separator};
-use crate::panels::{format_duration, on_project, select_caption_on_click};
-use crate::project::{ImportTarget, Project, TextPreset};
-use crate::video_track::LaneKind;
+mod captions;
+mod cards;
+mod media;
+mod samples;
+mod sounds;
+
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, Entity, FontWeight, ListAlignment, ListState, PathPromptOptions, Pixels,
+    Point, SharedString, Subscription, Window, canvas, div, prelude::*, px,
+};
+use std::path::PathBuf;
+
+use crate::assets::Icon;
+use crate::components::{
+    Button, ButtonSize, ButtonVariant, ContextMenu, ContextMenuItem, FieldDone, TextChanged, TextInput, Tooltip, card,
+    icon_view,
+};
+use crate::project::{BrowserTab, Project};
 use crate::theme::ActiveTheme;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Media,
-    Text,
-    Captions,
-}
+const TABS: [(BrowserTab, Icon, &str); 8] = [
+    (BrowserTab::Media, Icon::Clapperboard, "Media"),
+    (BrowserTab::Audio, Icon::Music, "Audio"),
+    (BrowserTab::Text, Icon::Type, "Text"),
+    (BrowserTab::Shapes, Icon::Shapes, "Shapes"),
+    (BrowserTab::Captions, Icon::Captions, "Captions"),
+    (BrowserTab::Effects, Icon::Sparkles, "Effects"),
+    (BrowserTab::Filters, Icon::Palette, "Filters"),
+    (BrowserTab::Transitions, Icon::Blend, "Transitions"),
+];
 
-/// Left panel: the media library and the caption list.
+/// Around the contents of a tab.
+const PADDING: f32 = 12.;
+const GAP: f32 = 8.;
+
 pub(crate) struct Browser {
     project: Entity<Project>,
-    tab: Tab,
-    /// The speech language list is open.
-    choosing_language: bool,
-    /// The "listen to" list is open.
-    choosing_source: bool,
+    samples: samples::Samples,
+    /// What a right click or a menu button shows.
+    menu: Entity<ContextMenu>,
+    /// Changes of the menu still to come until it is closed; its button
+    /// shows no tooltip over it meanwhile.
+    menu_changes: u8,
+    /// As last drawn, to fit the cards in.
+    width: f32,
+    /// Finds media and sounds by name.
+    search: Entity<TextInput>,
+    media: media::MediaView,
+    sounds: sounds::SoundView,
+    captions: captions::CaptionView,
+    /// The project's, as last seen: ids mean something else in the next.
+    generation: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// A name or a caption being typed over in its place.
+struct Edit<T> {
+    what: T,
+    input: Entity<TextInput>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Browser {
     pub(crate) fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&project, |_, _, cx| cx.notify()).detach();
+        let search = cx.new(|cx| TextInput::new("Search", cx).bare());
+        let mut subscriptions = vec![
+            cx.observe(&project, |this, _, cx| {
+                this.follow_project(cx);
+                cx.notify();
+            }),
+            Self::search_field(&search, cx),
+        ];
+        let menu = cx.new(|_| ContextMenu::new([]));
+        subscriptions.push(cx.observe(&menu, |this, _, cx| {
+            this.menu_changes = this.menu_changes.saturating_sub(1);
+            cx.notify();
+        }));
+        let captions = captions::CaptionView::new(cx);
+        subscriptions.extend(captions.fields().map(|field| Self::search_field(field, cx)));
         Self {
             project,
-            tab: Tab::Media,
-            choosing_language: false,
-            choosing_source: false,
+            samples: Default::default(),
+            menu,
+            menu_changes: 0,
+            width: 0.,
+            search,
+            media: Default::default(),
+            sounds: Default::default(),
+            captions,
+            generation: 0,
+            _subscriptions: subscriptions,
         }
     }
 
-    fn import_media(&mut self, cx: &mut Context<Self>) {
-        self.import(ImportTarget::Main, cx)
-    }
-
-    /// Asks where a missing media file is now.
-    fn locate(&mut self, media: crate::video_track::MediaId, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Locate".into()),
-        });
-        let generation = self.project.read(cx).generation();
-        let project = self.project.clone();
-        cx.spawn(async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = project.update(cx, |project, cx| {
-                        if project.generation() == generation {
-                            project.relink(media, path, cx)
-                        }
-                    });
-                }
+    /// Redraws as a field changes; Escape empties it.
+    fn search_field(field: &Entity<TextInput>, cx: &mut Context<Self>) -> Subscription {
+        cx.observe(field, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(field, |_, field, done: &FieldDone, cx| {
+            if !done.keep {
+                field.update(cx, |field, cx| field.set_content("", cx));
             }
         })
-        .detach();
     }
 
-    fn import(&mut self, target: ImportTarget, cx: &mut Context<Self>) {
+    fn follow_project(&mut self, cx: &mut Context<Self>) {
+        let generation = self.project.read(cx).generation();
+        if std::mem::replace(&mut self.generation, generation) != generation {
+            self.media.renaming = None;
+            self.captions.editing = None;
+        }
+        self.follow_sound(cx);
+        self.follow_playhead(cx);
+    }
+
+    fn say(&self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.project.update(cx, |project, cx| {
+            project.status = Some(status.into());
+            cx.notify();
+        });
+    }
+
+    /// Lets the person pick files or a folder, then hands them to `then`,
+    /// unless another project was opened meanwhile.
+    fn pick(
+        &mut self,
+        prompt: &'static str,
+        options: Pick,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+    ) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Import".into()),
+            files: options != Pick::Folder,
+            directories: options == Pick::Folder,
+            multiple: options == Pick::Files,
+            prompt: Some(prompt.into()),
         });
         let generation = self.project.read(cx).generation();
-        let project = self.project.clone();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let paths = paths.await;
-            let _ = project.update(cx, |project, cx| match paths {
-                _ if project.generation() != generation => {}
-                Ok(Ok(Some(paths))) => project.import_to(paths, target, cx),
+            let _ = this.update(cx, |this, cx| match paths {
+                _ if this.project.read(cx).generation() != generation => {}
+                Ok(Ok(Some(paths))) if !paths.is_empty() => then(this, paths, cx),
                 Ok(Err(error)) => {
-                    project.status =
-                        Some(format!("No file dialog here ({error}): drop files on the window instead").into());
-                    cx.notify();
+                    this.say(format!("No file dialog here ({error}): drop files on the window instead"), cx)
                 }
                 _ => {}
             });
@@ -91,689 +151,262 @@ impl Browser {
         .detach();
     }
 
-    fn import_srt(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Import".into()),
+    fn show_menu(&mut self, items: Vec<ContextMenuItem>, position: Point<Pixels>, cx: &mut Context<Self>) {
+        // It opens, and later closes.
+        self.menu_changes = 2;
+        self.menu.update(cx, |menu, cx| menu.show(items, position, cx));
+    }
+
+    /// A button that opens a menu.
+    fn menu_button(
+        &self,
+        id: &'static str,
+        icon: Icon,
+        name: &'static str,
+        cx: &Context<Self>,
+        items: fn(&Self, &mut Context<Self>) -> Vec<ContextMenuItem>,
+    ) -> Button {
+        let button = Button::new(id, "").with_icon(icon).variant(ButtonVariant::Ghost).size(ButtonSize::IconSmall);
+        let button = if self.menu_changes == 0 { button.tooltip(name) } else { button };
+        button.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            let items = items(this, cx);
+            this.show_menu(items, event.position(), cx);
+        }))
+    }
+
+    /// A menu entry that acts on this panel.
+    fn entry(
+        label: impl Into<SharedString>,
+        cx: &Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> ContextMenuItem {
+        let this = cx.entity();
+        ContextMenuItem::entry(label)
+            .on_select(move |window, cx| this.update(cx, |this, cx| action(this, window, cx)))
+    }
+
+    /// A field with `text` in the place of what it names. `done` gets the
+    /// new text, on Enter and when the keyboard goes elsewhere.
+    fn edit_in_place<T: Clone + PartialEq + 'static>(
+        what: T,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        slot: fn(&mut Self) -> &mut Option<Edit<T>>,
+        done: fn(&mut Self, T, String, &mut Context<Self>),
+    ) -> Edit<T> {
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("", cx).bare();
+            // Enter would take away the line breaks of one that has them.
+            if text.contains('\n') {
+                input = input.lines(2);
+            }
+            input.set_content(text.to_string(), cx);
+            input.select_everything(cx);
+            input
         });
-        let generation = self.project.read(cx).generation();
-        let project = self.project.clone();
-        cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
+        let focus = gpui::Focusable::focus_handle(input.read(cx), cx);
+        window.focus(&focus);
+        let (escaped, left) = (what.clone(), what.clone());
+        let finish = move |this: &mut Self, what: &T, keep: bool, cx: &mut Context<Self>| {
+            let Some(edit) = slot(this).take_if(|edit| edit.what == *what) else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = project.update(cx, |project, cx| {
-                if project.generation() != generation {
-                    return;
-                }
-                project.status = Some(match std::fs::read_to_string(&path) {
-                    Ok(contents) => {
-                        let cues = srt::parse(&contents);
-                        let count = cues.len();
-                        project.replace_captions(cues, cx);
-                        format!("Imported {count} captions").into()
-                    }
-                    Err(error) => format!("Could not read file: {error}").into(),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn export_srt(&mut self, cx: &mut Context<Self>) {
-        let contents = self.project.read(cx).captions.to_srt();
-        let directory = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let path = cx.prompt_for_new_path(&directory, Some("captions.srt"));
-        let project = self.project.clone();
-        cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(path))) = path.await else {
-                return;
-            };
-            let _ = project.update(cx, |project, cx| {
-                project.status = Some(if project.uses_file(&path) {
-                    crate::project::FILE_IN_USE.into()
-                } else {
-                    match std::fs::write(&path, contents) {
-                        Ok(()) => format!("Saved {}", path.display()).into(),
-                        Err(error) => format!("Could not save file: {error}").into(),
-                    }
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Asks which speech model to use (and whether to download it), then
-    /// starts transcribing.
-    fn auto_captions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.project.read(cx);
-        let source = project.effective_caption_source();
-        let source_name = project.caption_source_label(source);
-        if project.video.transcription_plan(source).is_none() {
-            let message = if project.video.media().is_empty() {
-                "Import a video or audio with speech first".to_string()
-            } else {
-                format!("{source_name} has no sound to listen to")
-            };
-            self.project.update(cx, |project, cx| {
-                project.status = Some(message.into());
-                cx.notify();
-            });
-            return;
-        }
-        let label = |quality: Quality, name: &str| {
-            if quality.is_downloaded() {
-                format!("{name}")
-            } else {
-                format!("{name} ({} MB download)", quality.megabytes())
+            if keep {
+                let text = edit.input.read(cx).content().to_string();
+                done(this, edit.what, text, cx);
             }
+            cx.notify();
         };
-        let labels = Quality::ALL.map(|quality| label(quality, quality.label()));
-        let replacing = match (project.captions.captions().is_empty(), source) {
-            (true, _) => "",
-            (false, crate::video_track::CaptionSource::All) => {
-                " The current captions are replaced; Cmd/Ctrl+Z brings them back."
-            }
-            (false, _) => {
-                " Captions in that stretch of the timeline are replaced, the others kept; \
-                 Cmd/Ctrl+Z brings them back."
-            }
-        };
-        let detail = format!(
-            "OpenCut listens to {source_name} and writes captions with their timing, in the \
-             language spoken. It runs on this computer; the speech model is downloaded once, \
-             the first time.{replacing}"
-        );
-        let answer = window.prompt(
-            gpui::PromptLevel::Info,
-            "Generate captions automatically?",
-            Some(&detail),
-            &[labels[1].as_str(), labels[0].as_str(), labels[2].as_str(), "Cancel"],
-            cx,
-        );
-        let project = self.project.clone();
-        cx.spawn(async move |_, cx| {
-            let quality = match answer.await {
-                Ok(0) => Quality::Better,
-                Ok(1) => Quality::Fast,
-                Ok(2) => Quality::Best,
-                _ => return,
-            };
-            let _ = project.update(cx, |project, cx| project.auto_captions(quality, cx));
-        })
-        .detach();
+        let subscriptions = [
+            cx.subscribe(&input, move |this, _, event: &FieldDone, cx| finish(this, &escaped, event.keep, cx)),
+            cx.on_blur(&focus, window, move |this, _, cx| finish(this, &left, true, cx)),
+        ];
+        Edit { what, input, _subscriptions: subscriptions }
     }
 
-    /// The speech language, and the models with their download buttons.
-    fn speech_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = window.theme();
+    // --- Shared pieces --------------------------------------------------
+
+    /// How many cards of at least `least` pixels fit side by side, and how
+    /// wide that makes them.
+    fn columns(&self, least: f32) -> (u16, f32) {
+        let room = (self.width - 2. * PADDING).max(least);
+        let columns = ((room + GAP) / (least + GAP)).floor().max(2.);
+        (columns as u16, (room + GAP) / columns - GAP)
+    }
+
+    fn tab_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let theme = *window.theme();
         let colors = theme.colors;
-        let project = self.project.read(cx);
-        let language = project.caption_language;
-        let downloading = project.model_download();
-
-        let picker = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(Label::new("Spoken language").muted())
-            .child(
-                Button::new("language", format!("{} ▾", language.label()))
-                    .size(ButtonSize::XSmall)
-                    .variant(ButtonVariant::Outline)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.choosing_language = !this.choosing_language;
-                        cx.notify();
-                    })),
-            );
-        let list = self.choosing_language.then(|| {
-            div()
-                .id("languages")
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .max_h(px(140.))
-                .overflow_y_scroll()
-                .p_1()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(colors.border)
-                .children(crate::autocaption::Language::ALL.map(|choice| {
-                    Button::new(choice.label(), choice.label())
-                        .size(ButtonSize::XSmall)
-                        .variant(if choice == language {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choosing_language = false;
-                            this.project.update(cx, |project, cx| {
-                                project.caption_language = choice;
-                                cx.notify();
-                            });
-                        }))
-                }))
-        });
-
-        let models = Quality::ALL.map(|quality| {
-            let state: gpui::AnyElement = match downloading {
-                Some((current, fraction)) if current == quality => div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .child(format!("{:.0}%", fraction * 100.0))
-                    .child(
-                        Button::new(("cancel-model", quality as usize), "Cancel")
-                            .size(ButtonSize::XSmall)
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(on_project(&self.project, |project, cx| {
-                                project.cancel_model_download(cx)
-                            })),
-                    )
-                    .into_any_element(),
-                _ if quality.is_downloaded() => div()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child("✓ Downloaded")
-                    .into_any_element(),
-                _ => Button::new(("download-model", quality as usize), "⬇ Download")
-                    .size(ButtonSize::XSmall)
-                    .variant(ButtonVariant::Outline)
-                    .disabled(downloading.is_some())
-                    .on_click(on_project(&self.project, move |project, cx| {
-                        project.download_model(quality, cx)
-                    }))
-                    .into_any_element(),
-            };
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_xs()
-                .child(format!("{} · {} MB", quality.label(), quality.megabytes()))
-                .child(state)
-        });
-
-        // What to listen to: all tracks as heard, one track, or the
-        // selected clip (Kdenlive's scopes, CapCut-style controls).
-        use crate::video_track::{CaptionSource, LaneKind};
-        let current = project.effective_caption_source();
-        let mut sources = vec![CaptionSource::All, CaptionSource::Main];
-        sources.extend(project.video.lanes().iter().filter_map(|lane| {
-            let heard = lane.clips.iter().any(|clip| {
-                project.video.asset(clip.media).is_some_and(|asset| asset.info.has_audio)
-            });
-            (heard || lane.kind == LaneKind::Audio).then_some(CaptionSource::Lane(lane.id))
-        }));
-        if let Some(clip) = project.video.selected() {
-            sources.push(CaptionSource::Clip(clip));
-        }
-        let source_labels: Vec<(CaptionSource, String)> = sources
-            .into_iter()
-            .map(|source| (source, project.caption_source_label(source)))
-            .collect();
-        let source_picker = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(Label::new("Listen to").muted())
-            .child(
-                Button::new("caption-source", format!("{} ▾", project.caption_source_label(current)))
-                    .size(ButtonSize::XSmall)
-                    .variant(ButtonVariant::Outline)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.choosing_source = !this.choosing_source;
-                        this.choosing_language = false;
-                        cx.notify();
-                    })),
-            );
-        let source_list = self.choosing_source.then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .p_1()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(colors.border)
-                .children(source_labels.into_iter().enumerate().map(|(index, (source, label))| {
-                    Button::new(("source", index), label)
-                        .size(ButtonSize::XSmall)
-                        .variant(if source == current {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choosing_source = false;
-                            this.project.update(cx, |project, cx| {
-                                project.caption_source = source;
-                                cx.notify();
-                            });
-                        }))
-                }))
-        });
-
+        let open = self.project.read(cx).ui.browser_tab;
+        // Names when they all fit; the tooltips say them otherwise.
+        let named = self.width >= 340.;
+        let small = self.width < 400.;
         div()
             .flex()
-            .flex_col()
-            .gap_1()
-            .child(source_picker)
-            .when_some(source_list, |this, list| this.child(list))
-            .child(picker)
-            .when_some(list, |this, list| this.child(list))
-            .child(Label::new("Speech models (each knows every language)").muted())
-            .children(models)
-            .into_any_element()
-    }
-
-    fn tab_button(&self, tab: Tab, label: &'static str, cx: &mut Context<Self>) -> Button {
-        Button::new(label, label)
-            .size(ButtonSize::Small)
-            .variant(if self.tab == tab {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.tab = tab;
-                cx.notify();
+            .flex_none()
+            .gap(px(2.))
+            .px(px(if small { 4. } else { 8. }))
+            .py_1p5()
+            .border_b_1()
+            .border_color(colors.border)
+            .children(TABS.map(|(tab, icon, name)| {
+                let on = tab == open;
+                div()
+                    .id(name)
+                    .flex()
+                    .flex_col()
+                    .flex_auto()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .h(px(if named { 44. } else { 32. }))
+                    .px(px(if small { 1. } else { 3. }))
+                    .rounded(theme.radius)
+                    .text_size(px(if small { 10. } else { 11. }))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_color(if on { colors.foreground } else { colors.muted_foreground })
+                    .when(on, |this| this.bg(colors.accent.opacity(0.7)).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |this| this.hover(|style| style.bg(colors.muted.opacity(0.6))))
+                    .child(icon_view(icon, 17., if on { colors.primary } else { colors.muted_foreground }))
+                    .map(|this| {
+                        if named {
+                            this.child(name)
+                        } else {
+                            this.tooltip(move |_, cx| Tooltip::view(name.into(), None, cx))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.project.update(cx, |project, cx| project.open_browser(tab, cx))
+                    }))
             }))
     }
+}
 
-    fn media_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = window.theme();
-        let colors = theme.colors;
-        let project = self.project.read(cx);
+/// What a file dialog offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    File,
+    Files,
+    Folder,
+}
 
-        let items = project.video.media().iter().map(|asset| {
-            let thumbnail = project.thumbnails.get(&asset.id).cloned();
-            let details = match asset.info.video {
-                Some(video) if asset.info.still => format!("Photo · {}×{}", video.width, video.height),
-                Some(video) => format!(
-                    "{} · {}×{}",
-                    format_duration(asset.info.duration),
-                    video.width,
-                    video.height
-                ),
-                None => format!("{} · audio", format_duration(asset.info.duration)),
-            };
-            let id = asset.id;
-            let has_video = asset.info.video.is_some();
-            let has_audio = asset.info.has_audio;
-            let missing = project.missing.contains(&id);
-            div()
-                .flex()
-                .gap_2()
-                .p_1p5()
-                .items_center()
-                .rounded(theme.radius)
-                .hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(64.))
-                        .h(px(36.))
-                        .rounded_sm()
-                        .overflow_hidden()
-                        .bg(gpui::black())
-                        .when_some(thumbnail, |this, image| {
-                            this.child(img(image).size_full().object_fit(ObjectFit::Cover))
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().truncate().child(asset.name.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(details),
-                        ),
-                )
-                .when(missing, |this| {
-                    this.child(
-                        Button::new(("locate", id), "Missing — Locate…")
-                            .size(ButtonSize::XSmall)
-                            .variant(ButtonVariant::Destructive)
-                            .on_click(cx.listener(move |this, _, _, cx| this.locate(id, cx))),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .when(has_video && !missing, |this| {
-                            this.child(
-                                Button::new(("add-main", id), "+ Main")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Outline)
-                                    .on_click(on_project(&self.project, move |project, cx| {
-                                        project.add_to_timeline(id, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new(("add-overlay", id), "+ Overlay")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Outline)
-                                    .on_click(on_project(&self.project, move |project, cx| {
-                                        project.add_to_lane(LaneKind::Video, id, cx)
-                                    })),
-                            )
-                        })
-                        .when(has_audio && !missing, |this| {
-                            this.child(
-                                Button::new(("add-audio", id), "+ Audio")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Outline)
-                                    .on_click(on_project(&self.project, move |project, cx| {
-                                        project.add_to_lane(LaneKind::Audio, id, cx)
-                                    })),
-                            )
-                        }),
-                )
-        });
+/// The part of a tab that scrolls.
+fn scrolling(id: &'static str) -> gpui::Stateful<Div> {
+    div().id(id).flex().flex_col().flex_1().min_h_0().gap_3().p(px(PADDING)).overflow_y_scroll()
+}
 
-        let empty = project.video.media().is_empty();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .p_2()
-                    .child(
-                        Button::new("import-media", "Import media")
-                            .size(ButtonSize::Small)
-                            .on_click(cx.listener(|this, _, _, cx| this.import_media(cx))),
-                    )
-                    .child(
-                        Button::new("import-music", "♪ Add music / audio")
-                            .size(ButtonSize::Small)
-                            .variant(ButtonVariant::Outline)
-                            .on_click(cx.listener(|this, _, _, cx| this.import(ImportTarget::Audio, cx))),
-                    ),
-            )
-            .child(Separator::horizontal())
-            .child(
-                div()
-                    .id("media-list")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .gap_0p5()
-                    .p_1()
-                    .overflow_y_scroll()
-                    .when(empty, |this| {
-                        this.child(
-                            div()
-                                .p_2()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(
-                                    "Import videos (mp4, mov, mkv, webm…) and photos (png, jpg, \
-                                     webp), or drop them on the window: they go to the end of \
-                                     the main track. Music and other sound go to an audio track \
-                                     at the playhead. Use + Overlay to lay a video over the main one.",
-                                ),
-                        )
+/// A few words over a group of cards.
+fn heading(text: impl Into<SharedString>) -> Div {
+    div().text_xs().font_weight(FontWeight::SEMIBOLD).child(text.into())
+}
+
+fn hint(text: impl Into<SharedString>, window: &Window) -> Div {
+    div().text_xs().text_color(window.theme().colors.muted_foreground).child(text.into())
+}
+
+/// A box with an icon around a bare field, and a button that empties it.
+fn field_box(id: &'static str, icon: Icon, field: &Entity<TextInput>, window: &Window, cx: &gpui::App) -> Div {
+    let theme = *window.theme();
+    let colors = theme.colors;
+    let focused = gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window);
+    let filled = !field.read(cx).content().is_empty();
+    let emptied = field.clone();
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .gap_1p5()
+        .min_w_0()
+        .h(px(28.))
+        .pl_2()
+        .pr(px(2.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(if focused { colors.ring } else { colors.border })
+        .bg(colors.background)
+        .text_xs()
+        .child(icon_view(icon, 13., colors.muted_foreground))
+        .child(div().flex_1().min_w_0().child(field.clone()))
+        .when(filled, |this| {
+            this.child(
+                Button::icon(id, Icon::X, "Clear").size(ButtonSize::IconXSmall).on_click(move |_, _, cx| {
+                    emptied.update(cx, |field, cx| {
+                        field.set_content("", cx);
+                        cx.emit(TextChanged("".into()));
                     })
-                    .children(items),
+                }),
             )
+        })
+}
+
+/// Minutes and seconds, for a card.
+fn short_time(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    match total / 3600 {
+        0 => format!("{}:{:02}", total / 60, total % 60),
+        hours => format!("{hours}:{:02}:{:02}", total / 60 % 60, total % 60),
     }
+}
 
-    fn text_tab(&self, window: &mut Window) -> impl IntoElement {
-        let theme = window.theme();
-        let colors = theme.colors;
-        let presets = TextPreset::ALL.map(|preset| {
-            div()
-                .id(preset.label())
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(56.))
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(colors.border)
-                .bg(gpui::black())
-                .cursor_pointer()
-                .hover(|style| style.border_color(colors.ring))
-                .map(|this| match preset {
-                    TextPreset::Plain => this.text_color(gpui::white()).text_sm().child("Default text"),
-                    TextPreset::Title => this
-                        .text_color(gpui::white())
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child("Title"),
-                    TextPreset::Label => this.child(
-                        div()
-                            .px_2()
-                            .bg(gpui::rgba(0x000000b3))
-                            .text_color(gpui::rgb(0xFFD60A))
-                            .text_xs()
-                            .child("Label"),
-                    ),
-                })
-                .on_click(on_project(&self.project, move |project, cx| project.add_text(preset, cx)))
-        });
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .gap_2()
-            .p_2()
-            .child(Label::new("Click to add at the playhead").muted())
-            .child(div().flex().flex_col().gap_2().children(presets))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child("Edit the words in the inspector, drag the text in the preview to place it."),
-            )
-    }
+/// The width of a filled bar, 0 to 1.
+fn progress_bar(part: f32, window: &Window) -> Div {
+    let colors = window.theme().colors;
+    div().flex_1().h(px(6.)).rounded_full().overflow_hidden().bg(colors.input).child(
+        div().h_full().rounded_full().bg(colors.primary).w(gpui::relative(part.clamp(0.0, 1.0))),
+    )
+}
 
-    fn captions_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let speech = self.speech_settings(window, cx);
-        let theme = window.theme();
-        let colors = theme.colors;
-        let project = self.project.read(cx);
-        let track = &project.captions;
-        let selected = track.selection_len();
-        let total = track.captions().len();
-
-        let rows = track.captions().iter().map(|caption| {
-            let is_selected = track.is_selected(caption.id);
-            div()
-                .id(("caption-row", caption.id))
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .px_2()
-                .py_1p5()
-                .rounded(theme.radius)
-                .border_1()
-                .cursor_pointer()
-                .map(|row| {
-                    if is_selected {
-                        row.bg(colors.sidebar_accent)
-                            .text_color(colors.sidebar_accent_foreground)
-                            .border_color(colors.sidebar_ring)
-                    } else {
-                        row.border_color(gpui::transparent_black())
-                            .hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
-                    }
-                })
-                .on_click(select_caption_on_click(&self.project, caption.id))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(format!(
-                            "{} → {}",
-                            format_timestamp(caption.start),
-                            format_timestamp(caption.end)
-                        )),
-                )
-                .child(div().text_sm().child(caption.text.replace('\n', " ")))
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_2()
-                    .child(match project.autocaption_progress() {
-                        Some(fraction) => div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(colors.muted)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .rounded_full()
-                                            .bg(colors.primary)
-                                            .w(gpui::relative(fraction.clamp(0.0, 1.0))),
-                                    ),
-                            )
-                            .child(
-                                Button::new("cancel-autocaption", "Cancel")
-                                    .size(ButtonSize::Small)
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_click(on_project(&self.project, |project, cx| {
-                                        project.cancel_autocaption(cx)
-                                    })),
-                            )
-                            .into_any_element(),
-                        None => Button::new("auto-captions", "✨ Auto captions")
-                            .size(ButtonSize::Small)
-                            .full_width()
-                            .on_click(cx.listener(|this, _, window, cx| this.auto_captions(window, cx)))
-                            .into_any_element(),
-                    })
-                    .child(speech)
-                    .child(Label::new(format!("{selected}/{total} selected")).muted())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                Button::new("import-srt", "Import SRT")
-                                    .variant(ButtonVariant::Outline)
-                                    .size(ButtonSize::Small)
-                                    .on_click(cx.listener(|this, _, _, cx| this.import_srt(cx))),
-                            )
-                            .child(
-                                Button::new("export-srt", "Export SRT")
-                                    .variant(ButtonVariant::Outline)
-                                    .size(ButtonSize::Small)
-                                    .on_click(cx.listener(|this, _, _, cx| this.export_srt(cx))),
-                            )
-                            .child(
-                                Button::new("add-caption", "Add")
-                                    .variant(ButtonVariant::Outline)
-                                    .size(ButtonSize::Small)
-                                    .on_click(on_project(&self.project, |project, cx| {
-                                        project.add_caption(cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("select-all", "Select all")
-                                    .variant(ButtonVariant::Ghost)
-                                    .size(ButtonSize::Small)
-                                    .on_click(on_project(&self.project, |project, cx| {
-                                        project.captions.select_all();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(Separator::horizontal())
-            .child(
-                div()
-                    .id("caption-list")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .gap_0p5()
-                    .p_1()
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
-            .child(
-                div()
-                    .p_2()
-                    .text_size(px(11.))
-                    .text_color(colors.muted_foreground)
-                    .child("Shift-click: range · Cmd/Ctrl-click: add/remove · Esc: clear"),
-            )
-    }
+fn new_rows() -> ListState {
+    ListState::new(0, ListAlignment::Top, px(300.))
 }
 
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = window.theme().colors;
-        let status = self.project.read(cx).status.clone();
-
-        div()
+        let open = self.project.read(cx).ui.browser_tab;
+        let content: AnyElement = match open {
+            BrowserTab::Media => self.media_tab(window, cx),
+            BrowserTab::Audio => self.sounds_tab(window, cx),
+            BrowserTab::Text => self.texts_tab(window, cx),
+            BrowserTab::Shapes => self.shapes_tab(window, cx),
+            BrowserTab::Captions => self.captions_tab(window, cx),
+            BrowserTab::Effects => self.effects_tab(window, cx),
+            BrowserTab::Filters => self.filters_tab(window, cx),
+            BrowserTab::Transitions => self.transitions_tab(window, cx),
+        };
+        let this = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let width = f32::from(bounds.size.width);
+                let _ = this.update(cx, |this, cx| {
+                    if (this.width - width).abs() > 0.5 {
+                        this.width = width;
+                        // This frame is under way: draw the next one.
+                        let this = cx.entity();
+                        cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        );
+        card(window)
+            .relative()
             .flex()
             .flex_col()
-            .size_full()
-            .rounded(gpui::px(8.))
-            .overflow_hidden()
-            .bg(colors.sidebar)
-            .text_color(colors.sidebar_foreground)
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .p_2()
-                    .child(self.tab_button(Tab::Media, "Media", cx))
-                    .child(self.tab_button(Tab::Text, "Text", cx))
-                    .child(self.tab_button(Tab::Captions, "Captions", cx)),
-            )
-            .child(Separator::horizontal())
-            .map(|this| match self.tab {
-                Tab::Media => this.child(self.media_tab(window, cx)),
-                Tab::Text => this.child(self.text_tab(window)),
-                Tab::Captions => this.child(self.captions_tab(window, cx)),
-            })
-            .when_some(status, |this, status| {
-                this.child(Separator::horizontal())
-                    .child(div().p_2().child(Label::new(status).muted()))
-            })
+            .child(measure.absolute().size_full())
+            .child(self.tab_bar(window, cx))
+            .child(content)
+            .child(self.menu.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_time;
+
+    #[test]
+    fn lengths_are_short_to_read() {
+        assert_eq!([0.4, 12.0, 75.6, 3725.0].map(short_time), ["0:00", "0:12", "1:16", "1:02:05"]);
     }
 }

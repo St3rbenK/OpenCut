@@ -587,7 +587,7 @@ mod tests {
         assert!((video.duration() - 2.0).abs() < 0.05);
 
         let mut captions = CaptionTrack::default();
-        captions.replace_all(vec![(0.0, 2.0, "Hi".into())]);
+        captions.replace_all(vec![(0.0, 2.0, "Hi".to_string())]);
         captions.select_all();
         captions.apply_style(crate::captions::StyleChange::Color(0x00FF00));
 
@@ -819,6 +819,18 @@ mod tests {
         let empty = OutputOptions { range: Some((2.0, 2.0)), ..OutputOptions::default() };
         assert!(export(empty, &video).is_err());
         let clip = video.clip_at(0.0).unwrap().clip.id;
+        // A reversed clip has its sound in the file, at the master volume.
+        let mut turned = video.clone();
+        turned.set_reversed(clip, true);
+        turned.set_master_volume(0.5);
+        let wav = OutputOptions { format: ExportFormat::Wav, ..OutputOptions::default() };
+        let peak = |video: &VideoTrack| {
+            let out = export(wav, video).unwrap();
+            let peaks = media::peaks(&out, 50).unwrap();
+            let _ = std::fs::remove_file(out);
+            peaks[20..120].iter().fold(0f32, |most, peak| most.max(*peak))
+        };
+        assert!((peak(&turned) / peak(&video) - 0.5).abs() < 0.05);
         video.set_volume(clip, 0.0);
         let silent = OutputOptions { format: ExportFormat::M4a, ..OutputOptions::default() };
         assert_eq!(export(silent, &video), Err("There is no sound to export".into()));

@@ -16,6 +16,7 @@ pub mod effects;
 pub mod export;
 pub mod fonts;
 mod fft;
+pub mod filmstrip;
 pub mod history;
 pub mod keyframes;
 pub mod look;

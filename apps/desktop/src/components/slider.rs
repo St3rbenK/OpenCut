@@ -52,7 +52,8 @@ pub(crate) fn slider(
                 };
                 let line = track(bounds.left(), bounds.right());
                 window.paint_quad(fill(line, colors.muted_foreground.opacity(0.3)).corner_radii(px(2.)));
-                let (a, b) = (x(rest), x(value));
+                // Resting at full, like opacity: filled up to the knob.
+                let (a, b) = (x(if rest >= max { min } else { rest }), x(value));
                 window.paint_quad(fill(track(a.min(b), a.max(b)), colors.primary).corner_radii(px(2.)));
                 let knob = Bounds::centered_at(point(b, middle), size(px(KNOB), px(KNOB)));
                 window.paint_quad(fill(knob, colors.primary).corner_radii(px(KNOB / 2.)));
