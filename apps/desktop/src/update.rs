@@ -77,9 +77,19 @@ fn newest(json: &str, current: &str) -> Option<Update> {
         .map(|(_, update)| update)
 }
 
+/// Installed by the Microsoft Store, which updates the app by itself.
+fn from_store() -> bool {
+    cfg!(target_os = "windows")
+        && std::env::current_exe()
+            .is_ok_and(|exe| exe.components().any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps")))
+}
+
 /// Asks GitHub (blocking; run it in the background). Any failure, like
 /// being offline, just means no banner.
 pub(crate) fn check() -> Option<Update> {
+    if from_store() {
+        return None;
+    }
     let mut response = ureq::get(RELEASES_API)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "OpenCut-Desktop")

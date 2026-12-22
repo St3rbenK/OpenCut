@@ -1,0 +1,92 @@
+name: Microsoft Store package
+
+# Packs a published Windows build as an MSIX for the Microsoft Store, and
+# checks that it installs and starts. Nothing is sent to the Store: download
+# the artifact and upload it in Partner Center.
+# Set these repository variables from Partner Center > Product identity:
+# STORE_IDENTITY, STORE_PUBLISHER, STORE_PUBLISHER_DISPLAY, STORE_DISPLAY.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release to pack, e.g. desktop-v0.12.0 (empty: the newest)"
+  push:
+    paths: ["apps/desktop/packaging/windows/store/**", ".github/workflows/store-package.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  msix:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.inputs.tag }}
+      IDENTITY: ${{ vars.STORE_IDENTITY || 'OpenCutTest' }}
+      PUBLISHER: ${{ vars.STORE_PUBLISHER || 'CN=OpenCut Test' }}
+      PUBLISHER_DISPLAY: ${{ vars.STORE_PUBLISHER_DISPLAY || 'OpenCut Test' }}
+      DISPLAY_NAME: ${{ vars.STORE_DISPLAY || 'OpenCut' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the Windows build
+        run: |
+          $tag = $env:TAG
+          if (-not $tag) {
+            $tag = gh api "repos/$env:GITHUB_REPOSITORY/releases" --jq '[.[] | select((.draft | not) and (.tag_name | startswith("desktop-v")) and any(.assets[]; .name | endswith("-windows-x86_64.zip")))][0].tag_name'
+          }
+          if (-not $tag) { throw "No release with a Windows build" }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "*-windows-x86_64.zip" --dir build
+          if ($LASTEXITCODE) { throw "download failed" }
+          Expand-Archive build\*.zip build
+          "VERSION=$($tag -replace '^desktop-v', '')" >> $env:GITHUB_ENV
+
+      - name: Pack
+        run: |
+          apps\desktop\packaging\windows\store\build.ps1 -App build\OpenCut -Version $env:VERSION -Out dist `
+            -Identity $env:IDENTITY -Publisher $env:PUBLISHER -PublisherDisplay $env:PUBLISHER_DISPLAY -Display $env:DISPLAY_NAME
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store-package
+          path: dist/*.msix
+
+      # On a copy signed with a throwaway certificate, as Windows installs
+      # nothing unsigned. The Store's own signature replaces it.
+      - name: Install and start it
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $env:PUBLISHER -KeyUsage DigitalSignature `
+            -CertStoreLocation Cert:\CurrentUser\My -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          Export-Certificate $cert -FilePath test.cer | Out-Null
+          Import-Certificate test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Copy-Item dist\*.msix test.msix
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" | Select-Object -Last 1
+          & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint test.msix
+          if ($LASTEXITCODE) { throw "signing failed" }
+          Import-Module Appx -UseWindowsPowerShell -WarningAction SilentlyContinue
+          Add-AppxPackage (Resolve-Path test.msix).Path
+          $package = Get-AppxPackage $env:IDENTITY
+          $package | Format-List Name, Version, PackageFamilyName, InstallLocation
+          Start-Process "shell:AppsFolder\$($package.PackageFamilyName)!App"
+          Start-Sleep 20
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
+          [Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+          $picture.Save("$PWD\started.png")
+          $running = Get-Process OpenCut -ErrorAction SilentlyContinue
+          if (-not $running) { throw "The app closed right after starting" }
+          "Running from $($running.Path)"
+          $running | Stop-Process
+          Remove-AppxPackage $package.PackageFullName
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: started
+          path: started.png
+          if-no-files-found: ignore

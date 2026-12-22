@@ -32,7 +32,7 @@ const EN = {
   andHow: "This is a preview: exporting is still being tested on some phones. To install a newer version you will have to uninstall the old one, which deletes the app's projects.",
   english: "The app's interface is in English.",
   fork: 'An independent desktop version, made by the community from <a href="https://github.com/OpenCut-app/OpenCut">OpenCut</a>. This is not the project\'s official site.',
-  license: "MIT license", issues: "Report a problem",
+  license: "MIT license", issues: "Report a problem", privacy: "Privacy",
 };
 
 const texts = [...document.querySelectorAll("[data-t]")];
