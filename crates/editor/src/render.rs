@@ -7,15 +7,38 @@ use std::path::PathBuf;
 
 use media::{VideoDecoder, VideoFrame};
 
-use crate::look::{Look, apply, for_rows};
-use crate::video_track::{FramePlan, FrameSource, Overlay, TransitionKind};
+use crate::look::{BlendMode, Crop, Look, apply};
+use crate::mask::{Mask, cut_out};
+use crate::pixels::{Pixels, blur, for_rows, lerp, pixel, resample, shrink};
+use crate::video_track::{Background, FramePlan, FrameSource, Overlay, TransitionKind};
 
 /// Open decoders, one per file and side of a transition (so a transition
 /// within one file doesn't seek back and forth).
 pub struct Decoders {
     size: (u32, u32),
     upscale: bool,
-    open: HashMap<(PathBuf, u8, bool), VideoDecoder>,
+    open: HashMap<DecoderKey, VideoDecoder>,
+    /// The last mask drawn for each side: they rarely change.
+    masks: HashMap<u8, (Mask, (usize, usize), Vec<u8>)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DecoderKey {
+    path: PathBuf,
+    side: u8,
+    fill: bool,
+    reversed: bool,
+    /// Decoded at up to twice the size, to stay sharp once cropped.
+    double: bool,
+}
+
+/// A source's picture, ready to be placed.
+struct Picture {
+    frame: VideoFrame,
+    /// How large it is on the canvas, before zoom.
+    size: (f32, f32),
+    /// The canvas behind it, unless that is black.
+    behind: Option<Vec<u8>>,
 }
 
 impl Decoders {
@@ -24,6 +47,7 @@ impl Decoders {
             size,
             upscale,
             open: HashMap::new(),
+            masks: HashMap::new(),
         }
     }
 
@@ -31,13 +55,23 @@ impl Decoders {
         self.size
     }
 
-    fn frame(&mut self, source: &FrameSource, side: u8) -> Option<VideoFrame> {
-        let key = (source.path.clone(), side, source.fill);
+    fn decode(&mut self, source: &FrameSource, side: u8) -> Option<VideoFrame> {
+        let kept = source.look.crop.kept();
+        let key = DecoderKey {
+            path: source.path.clone(),
+            side,
+            fill: source.fill,
+            reversed: source.reversed,
+            // Whichever side ends up limiting it: a tall part of a wide
+            // video fills an upright frame.
+            double: kept.0 * kept.1 < 0.5,
+        };
         if !self.open.contains_key(&key) {
             if self.open.len() >= 8 {
                 self.open.clear();
             }
-            let decoder = VideoDecoder::open(&source.path, self.size.0, self.size.1).ok()?;
+            let times = if key.double { 2 } else { 1 };
+            let decoder = VideoDecoder::open(&source.path, self.size.0 * times, self.size.1 * times).ok()?;
             let decoder = if source.fill {
                 decoder.with_cover()
             } else if self.upscale {
@@ -45,11 +79,74 @@ impl Decoders {
             } else {
                 decoder
             };
+            // More pixels than the file has would only take time.
+            let decoder = if key.double { decoder.without_upscale() } else { decoder };
+            let decoder = if source.reversed { decoder.with_backward() } else { decoder };
             self.open.insert(key.clone(), decoder);
         }
-        let mut frame = self.open.get_mut(&key)?.frame_at(source.time).ok().flatten()?;
-        apply(&source.look, &mut frame.bgra, frame.width as usize);
-        Some(frame)
+        self.open.get_mut(&key)?.frame_at(source.time).ok().flatten()
+    }
+
+    /// The source's picture with everything done to it but its placement.
+    fn picture(&mut self, source: &FrameSource, side: u8) -> Option<Picture> {
+        let mut frame = self.decode(source, side)?;
+        let look = &source.look;
+        let mut size = (frame.width as f32, frame.height as f32);
+        if look.crop != Crop::default() {
+            cut(&mut frame, look.crop);
+            // What is left fits (or fills) the canvas like a whole picture.
+            let (w, h) = (frame.width as f32, frame.height as f32);
+            let (across, down) = (self.size.0 as f32 / w, self.size.1 as f32 / h);
+            let scale = if source.fill { across.max(down) } else { across.min(down) };
+            let scale = if self.upscale || source.fill { scale } else { scale.min(1.0) };
+            size = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
+        }
+        let width = frame.width as usize;
+        apply(look, &mut frame.bgra, width);
+        crate::effects::apply(&source.effects, source.clip_time, &mut frame);
+        // Before the mask: the background shows around it.
+        let behind = self.behind(source, &frame, size);
+        if let Some(mask) = look.mask {
+            let shape = (width, frame.height as usize);
+            let kept = self.masks.get(&side).is_some_and(|(m, s, _)| *m == mask && *s == shape);
+            if !kept {
+                self.masks.insert(side, (mask, shape, mask.coverage(shape.0, shape.1)));
+            }
+            cut_out(&self.masks[&side].2, &mut frame.bgra, width);
+        }
+        if source.shown < 1.0 {
+            let edge = (source.shown.max(0.0) * width as f32).round() as usize;
+            // The left edge as seen, mirrored or not.
+            let hidden = if look.flip_h { 0..width - edge } else { edge..width };
+            for_rows(&mut frame.bgra, width * 4, |_, row| row[hidden.start * 4..hidden.end * 4].fill(0));
+        }
+        Some(Picture { frame, size, behind })
+    }
+
+    /// The canvas behind a main-track picture, if it isn't black and can be
+    /// seen.
+    fn behind(&self, source: &FrameSource, frame: &VideoFrame, size: (f32, f32)) -> Option<Vec<u8>> {
+        if source.background == Background::Black {
+            return None;
+        }
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        let covered = size.0 >= width as f32
+            && size.1 >= height as f32
+            && source.look.in_place()
+            && source.look.mask.is_none()
+            && source.shown >= 1.0
+            && frame.bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
+        if covered {
+            return None;
+        }
+        match source.background {
+            Background::Black => None,
+            Background::Color(color) => {
+                let [b, g, r, _] = color.to_le_bytes();
+                Some([b, g, r, 255].repeat(width * height))
+            }
+            Background::Blur(much) => Some(blurred(frame, width, height, much)),
+        }
     }
 
     /// The finished frame: `plan` for the main track, then each overlay
@@ -59,8 +156,9 @@ impl Decoders {
         let (width, height) = self.size;
         for (index, overlay) in overlays.iter().enumerate() {
             let side = 2 + index.min(200) as u8;
-            if let Some(frame) = self.frame(&overlay.source, side) {
-                paste(&mut canvas, width, height, &frame, overlay_box(&frame, width, height, overlay), &overlay.source.look);
+            if let Some(picture) = self.picture(&overlay.source, side) {
+                let target = overlay_box(picture.size, width, height, overlay);
+                paste(&mut canvas, width, height, &picture.frame, target, &overlay.source.look);
             }
         }
         canvas
@@ -72,8 +170,8 @@ impl Decoders {
         match plan {
             FramePlan::Black => layer(width, height, None),
             FramePlan::Single(source) => {
-                let frame = self.frame(source, 0);
-                placed(width, height, Some(source), frame.as_ref())
+                let picture = self.picture(source, 0);
+                placed(width, height, Some(source), picture)
             }
             FramePlan::Blend {
                 from,
@@ -81,35 +179,81 @@ impl Decoders {
                 kind,
                 progress,
             } => {
-                let from_frame = from.as_ref().and_then(|source| self.frame(source, 0));
-                let to_frame = to.as_ref().and_then(|source| self.frame(source, 1));
-                let a = placed(width, height, from.as_ref(), from_frame.as_ref());
-                let b = placed(width, height, to.as_ref(), to_frame.as_ref());
+                let from_frame = from.as_ref().and_then(|source| self.picture(source, 0));
+                let to_frame = to.as_ref().and_then(|source| self.picture(source, 1));
+                let a = placed(width, height, from.as_ref(), from_frame);
+                let b = placed(width, height, to.as_ref(), to_frame);
                 blend(*kind, *progress, &a, &b, width, height)
             }
         }
     }
 }
 
-/// Black with `frame` on it, placed the way its look says.
-fn placed(width: u32, height: u32, source: Option<&FrameSource>, frame: Option<&VideoFrame>) -> Vec<u8> {
-    let (Some(source), Some(frame)) = (source, frame) else {
+/// The background with `picture` on it, placed the way its look says.
+fn placed(width: u32, height: u32, source: Option<&FrameSource>, picture: Option<Picture>) -> Vec<u8> {
+    let (Some(source), Some(Picture { frame, size, behind })) = (source, picture) else {
         return layer(width, height, None);
     };
-    let look = &source.look;
+    // Nothing is under the main track to blend with.
+    let look = Look { blend: BlendMode::Normal, ..source.look };
+    let own_size = size == (frame.width as f32, frame.height as f32);
     // The common case: nothing to turn, resize or blend.
-    if look.in_place() && look.key.is_none() && !media::is_still(&source.path) {
-        return layer(width, height, Some(frame));
+    if behind.is_none() && own_size && look.in_place() && look.key.is_none() && !media::is_still(&source.path) {
+        return layer(width, height, Some(&frame));
     }
-    let mut canvas = layer(width, height, None);
+    let mut canvas = behind.unwrap_or_else(|| layer(width, height, None));
     let target = Target {
         center: (
             width as f32 * (0.5 + look.offset.0),
             height as f32 * (0.5 + look.offset.1),
         ),
-        size: (frame.width as f32 * look.zoom, frame.height as f32 * look.zoom),
+        size: (size.0 * look.zoom, size.1 * look.zoom),
     };
-    paste(&mut canvas, width, height, frame, target, look);
+    paste(&mut canvas, width, height, &frame, target, &look);
+    canvas
+}
+
+/// Cuts the sides off a picture.
+fn cut(frame: &mut VideoFrame, crop: Crop) {
+    let part = |size: u32, before: f32, after: f32| {
+        let from = ((before * size as f32).round() as usize).min(size as usize - 1);
+        let to = size as usize - (after * size as f32).round() as usize;
+        from..to.clamp(from + 1, size as usize)
+    };
+    let columns = part(frame.width, crop.left, crop.right);
+    let lines = part(frame.height, crop.top, crop.bottom);
+    let row = frame.width as usize * 4;
+    let mut bgra = Vec::with_capacity(columns.len() * lines.len() * 4);
+    for line in lines.clone() {
+        bgra.extend_from_slice(&frame.bgra[line * row + columns.start * 4..line * row + columns.end * 4]);
+    }
+    (frame.width, frame.height, frame.bgra) = (columns.len() as u32, lines.len() as u32, bgra);
+}
+
+/// A blurred copy of a picture covering the whole canvas.
+fn blurred(frame: &VideoFrame, width: usize, height: usize, much: f32) -> Vec<u8> {
+    // Nothing finer than this survives the blur, so the work is done on a
+    // small copy, the same at every canvas size.
+    const LONGEST: f32 = 120.0;
+    let (w, h) = (frame.width as f32, frame.height as f32);
+    let scale = (LONGEST / w.max(h)).min(1.0);
+    let small = |size: f32| ((size * scale).round() as usize).max(1);
+    let (sw, sh) = (small(w), small(h));
+    let mut bgra = shrink(
+        Pixels { bgra: &frame.bgra, width: frame.width as usize, height: frame.height as usize },
+        sw,
+        sh,
+    );
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    blur(&mut bgra, sw, sh, 1.5 + much.clamp(0.0, 1.0) * 8.0);
+    // Small pixels per canvas pixel when the canvas is just covered.
+    let step = (sw as f32 / width as f32).min(sh as f32 / height as f32);
+    let start = |size: usize, canvas: usize| (size as f32 - canvas as f32 * step) / 2.0;
+    let mut canvas = vec![0; width * height * 4];
+    let origin = (start(sw, width), start(sh, height));
+    resample(Pixels { bgra: &bgra, width: sw, height: sh }, &mut canvas, width, origin, (step, step));
     canvas
 }
 
@@ -151,15 +295,15 @@ pub struct Target {
 
 /// Where an overlay goes: its scale and position (0..1 of the canvas),
 /// kept inside the frame, then moved and zoomed as its look says.
-fn overlay_box(frame: &VideoFrame, width: u32, height: u32, overlay: &Overlay) -> Target {
+fn overlay_box(size: (f32, f32), width: u32, height: u32, overlay: &Overlay) -> Target {
     let look = &overlay.source.look;
-    let along = |size: u32, canvas: u32, position: f32, offset: f32| {
-        let size = (size as f32 * overlay.scale).round().clamp(1.0, canvas as f32);
+    let along = |size: f32, canvas: u32, position: f32, offset: f32| {
+        let size = (size * overlay.scale).round().clamp(1.0, canvas as f32);
         let start = (position * canvas as f32 - size / 2.0).round().clamp(0.0, canvas as f32 - size);
         (start + size / 2.0 + offset * canvas as f32, size * look.zoom)
     };
-    let (cx, w) = along(frame.width, width, overlay.position.0, look.offset.0);
-    let (cy, h) = along(frame.height, height, overlay.position.1, look.offset.1);
+    let (cx, w) = along(size.0, width, overlay.position.0, look.offset.0);
+    let (cy, h) = along(size.1, height, overlay.position.1, look.offset.1);
     Target { center: (cx, cy), size: (w, h) }
 }
 
@@ -188,10 +332,8 @@ pub fn paste(canvas: &mut [u8], width: u32, height: u32, frame: &VideoFrame, tar
     let (columns, lines) = (span(cx, rx, width), span(cy, ry, height));
     let alpha = (opacity * 256.0).round() as u32;
     let row = width as usize * 4;
-    let pixel = |x: usize, y: usize| {
-        let at = (y * sw + x) * 4;
-        u32::from_le_bytes([frame.bgra[at], frame.bgra[at + 1], frame.bgra[at + 2], frame.bgra[at + 3]])
-    };
+    let pixel = |x: usize, y: usize| pixel(&frame.bgra, y * sw + x);
+    let blend = look.blend;
     // Upright at its own size, on whole pixels: no sampling needed.
     let start = (cx - sw as f32 / 2.0, cy - sh as f32 / 2.0);
     let exact = look.rotation == 0.0
@@ -212,7 +354,7 @@ pub fn paste(canvas: &mut [u8], width: u32, height: u32, frame: &VideoFrame, tar
                 let at = x as i64 - start.0 as i64;
                 if at >= 0 && at < sw as i64 {
                     let at = if look.flip_h { sw - 1 - at as usize } else { at as usize };
-                    lay_over(out, pixel(at, from), alpha);
+                    lay_over(out, pixel(at, from), alpha, blend);
                 }
             }
             return;
@@ -234,28 +376,23 @@ pub fn paste(canvas: &mut [u8], width: u32, height: u32, frame: &VideoFrame, tar
             let (wx, wy) = ((fx & 255) as u32, (fy & 255) as u32);
             let top = lerp(pixel(x0, y0), pixel(x1, y0), wx);
             let bottom = lerp(pixel(x0, y1), pixel(x1, y1), wx);
-            lay_over(out, lerp(top, bottom, wy), alpha);
+            lay_over(out, lerp(top, bottom, wy), alpha, blend);
         }
     });
 }
 
-/// `a` to `b` by `weight` 256ths, on all four channels at once.
-#[inline(always)]
-fn lerp(a: u32, b: u32, weight: u32) -> u32 {
-    const EVEN: u32 = 0x00FF_00FF;
-    let mix = |a: u32, b: u32| ((a * (256 - weight) + b * weight + 0x0080_0080) >> 8) & EVEN;
-    mix(a & EVEN, b & EVEN) | (mix((a >> 8) & EVEN, (b >> 8) & EVEN) << 8)
-}
-
 /// One premultiplied BGRA pixel over an opaque one, at `alpha` 256ths.
 #[inline(always)]
-fn lay_over(under: &mut [u8], pixel: u32, alpha: u32) {
+fn lay_over(under: &mut [u8], pixel: u32, alpha: u32, blend: BlendMode) {
     let pixel = if alpha == 256 { pixel } else { lerp(0, pixel, alpha) };
     let covered = pixel >> 24;
     if covered == 0 {
         return;
     }
     let over = pixel.to_le_bytes();
+    if blend != BlendMode::Normal {
+        return mix_in(under, over, blend);
+    }
     if covered == 255 {
         under[..4].copy_from_slice(&over);
         return;
@@ -265,6 +402,32 @@ fn lay_over(under: &mut [u8], pixel: u32, alpha: u32) {
         *under = (over as u32 + (*under as u32 * left + 127) / 255).min(255) as u8;
     }
     under[3] = 255;
+}
+
+/// One premultiplied BGRA pixel blended into an opaque one.
+#[inline]
+fn mix_in(under: &mut [u8], over: [u8; 4], blend: BlendMode) {
+    let share = |a: u32, b: u32| (a * b + 127) / 255;
+    let alpha = over[3] as u32;
+    for (under, over) in under.iter_mut().zip(over).take(3) {
+        let (below, over) = (*under as u32, over as u32);
+        // What is under, where the picture covers it: `over` is already
+        // that much of its color.
+        let part = share(below, alpha);
+        let rest = below - part;
+        let mixed = match blend {
+            BlendMode::Normal => rest + over,
+            BlendMode::Multiply => rest + share(over, below),
+            BlendMode::Screen => below + over - share(over, below),
+            BlendMode::Overlay if below < 128 => rest + 2 * share(over, below),
+            BlendMode::Overlay => rest + alpha - 2 * share(alpha.saturating_sub(over), 255 - below),
+            BlendMode::Darken => rest + over.min(part),
+            BlendMode::Lighten => rest + over.max(part),
+            BlendMode::Add => below + over,
+            BlendMode::Difference => rest + over.abs_diff(part),
+        };
+        *under = mixed.min(255) as u8;
+    }
 }
 
 /// `a` giving way to `b` at `progress` (0 → 1).
@@ -373,6 +536,20 @@ fn mix(a: &[u8], b: &[u8], t: f32) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn source(path: PathBuf, look: Look) -> FrameSource {
+        FrameSource {
+            path,
+            time: 0.0,
+            fill: false,
+            look,
+            reversed: false,
+            effects: Vec::new(),
+            clip_time: 0.0,
+            shown: 1.0,
+            background: Background::Black,
+        }
+    }
+
     fn solid(value: u8, w: usize, h: usize) -> Vec<u8> {
         [value, value, value, 255].repeat(w * h)
     }
@@ -431,11 +608,11 @@ mod tests {
         let mut canvas = [0u8, 0, 0, 255].repeat(8 * 8);
         // Half size in the top-right corner (pushed inside the frame).
         let overlay = Overlay {
-            source: FrameSource { path: "a.mp4".into(), time: 0.0, fill: false, look: Look::default() },
+            source: source("a.mp4".into(), Look::default()),
             scale: 0.5,
             position: (1.0, 0.0),
         };
-        let target = overlay_box(&frame, 8, 8, &overlay);
+        let target = overlay_box((4.0, 4.0), 8, 8, &overlay);
         paste(&mut canvas, 8, 8, &frame, target, &overlay.source.look);
         let px = |x: usize, y: usize| canvas[(y * 8 + x) * 4];
         assert_eq!((px(6, 0), px(7, 1)), (200, 200));
@@ -497,6 +674,179 @@ mod tests {
             assert_eq!(at(0.0), a, "{kind:?} starts");
             assert_eq!(at(1.0), b, "{kind:?} ends");
             assert_eq!(at(0.4).len(), a.len(), "{kind:?}");
+        }
+    }
+
+    /// One pixel of `over` (premultiplied) on a gray of `under`.
+    fn mixed(blend: BlendMode, under: u8, over: [u8; 4]) -> u8 {
+        let mut canvas = [under, under, under, 255];
+        lay_over(&mut canvas, u32::from_le_bytes(over), 256, blend);
+        assert_eq!(canvas[3], 255);
+        canvas[0]
+    }
+
+    #[test]
+    fn blend_modes_do_what_their_names_say() {
+        let at = |blend| [mixed(blend, 200, [100, 100, 100, 255]), mixed(blend, 50, [100, 100, 100, 255])];
+        assert_eq!(at(BlendMode::Normal), [100, 100]);
+        assert_eq!(at(BlendMode::Multiply), [78, 20]);
+        assert_eq!(at(BlendMode::Screen), [222, 130]);
+        assert_eq!(at(BlendMode::Overlay), [189, 40]);
+        assert_eq!(at(BlendMode::Darken), [100, 50]);
+        assert_eq!(at(BlendMode::Lighten), [200, 100]);
+        assert_eq!(at(BlendMode::Add), [255, 150]);
+        assert_eq!(at(BlendMode::Difference), [100, 50]);
+        for blend in BlendMode::ALL {
+            assert_eq!(mixed(blend, 90, [0; 4]), 90, "{blend:?}: see-through changes nothing");
+            // Half there is halfway, give or take rounding.
+            let (full, half) = (mixed(blend, 90, [160, 160, 160, 255]), mixed(blend, 90, [80, 80, 80, 128]));
+            assert!((half as i32 - (90 + full as i32) / 2).abs() <= 2, "{blend:?}: {full} {half}");
+        }
+    }
+
+    /// A photo, left half red and right half blue, rendered 160x90.
+    fn shot(name: &str, size: (u32, u32), change: impl FnOnce(&mut FrameSource)) -> impl Fn(usize, usize) -> [u8; 3] {
+        let path = std::env::temp_dir().join(format!("opencut-render-{}-{name}.png", std::process::id()));
+        image::RgbImage::from_fn(size.0, size.1, |x, _| image::Rgb(if x < size.0 / 2 { [255, 0, 0] } else { [0, 0, 255] }))
+            .save(&path)
+            .unwrap();
+        let mut source = source(path.clone(), Look::default());
+        change(&mut source);
+        let canvas = Decoders::new((160, 90), true).render(&FramePlan::Single(source));
+        let _ = std::fs::remove_file(path);
+        move |x, y| {
+            let at = (y * 160 + x) * 4;
+            assert_eq!(canvas[at + 3], 255);
+            [canvas[at + 2], canvas[at + 1], canvas[at]]
+        }
+    }
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    const BLACK: [u8; 3] = [0, 0, 0];
+
+    #[test]
+    fn a_cropped_picture_fits_the_frame_anew() {
+        // The left quarter of a wide picture is as tall as the frame allows.
+        let at = shot("crop", (320, 180), |source| source.look.crop = Crop { right: 0.75, ..Crop::default() });
+        assert_eq!([at(65, 5), at(80, 45), at(95, 85)], [RED; 3]);
+        assert_eq!([at(50, 45), at(110, 45)], [BLACK; 2]);
+        // The middle of it, half of each side: the frame is full again.
+        let middle = Crop { left: 0.25, right: 0.25, top: 0.25, bottom: 0.25 };
+        let at = shot("middle", (320, 180), |source| source.look.crop = middle);
+        assert_eq!([at(2, 2), at(70, 88), at(90, 2), at(157, 88)], [RED, RED, BLUE, BLUE]);
+        // Filling covers it, also from a file smaller than the frame.
+        for size in [(640, 360), (64, 36)] {
+            let at = shot("filled", size, |source| {
+                source.look.crop = Crop { left: 0.35, right: 0.35, ..Crop::default() };
+                source.fill = true;
+            });
+            assert_eq!([at(2, 2), at(70, 88), at(90, 2), at(157, 88)], [RED, RED, BLUE, BLUE], "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_background_shows_where_the_picture_does_not() {
+        let at = shot("color", (90, 90), |source| source.background = Background::Color(0x10_80_F0));
+        assert_eq!([at(5, 45), at(60, 45), at(100, 45)], [[0x10, 0x80, 0xF0], RED, BLUE]);
+        let at = shot("blur", (90, 90), |source| source.background = Background::Blur(0.5));
+        let (left, right) = (at(5, 45), at(154, 45));
+        assert!(left[0] > 200 && left[2] < 40 && right[2] > 200, "{left:?} {right:?}");
+        // Around a mask too.
+        let at = shot("around", (160, 90), |source| {
+            source.background = Background::Color(0xFFFFFF);
+            source.look.mask = Some(Mask::default());
+        });
+        assert_eq!([at(2, 2), at(75, 45)], [[255; 3], RED]);
+    }
+
+    #[test]
+    fn masks_wipes_and_effects_reach_the_frame() {
+        let at = shot("mask", (160, 90), |source| {
+            source.look.mask = Some(Mask { invert: true, ..Mask::default() });
+        });
+        assert_eq!([at(2, 2), at(75, 45), at(157, 45)], [RED, BLACK, BLUE]);
+        let at = shot("wipe", (160, 90), |source| source.shown = 0.25);
+        assert_eq!([at(38, 45), at(42, 45)], [RED, BLACK]);
+        let at = shot("mirrored-wipe", (160, 90), |source| {
+            source.shown = 0.25;
+            source.look.flip_h = true;
+        });
+        assert_eq!([at(38, 45), at(42, 45)], [BLUE, BLACK]);
+        let at = shot("effect", (160, 90), |source| {
+            source.effects = vec![crate::effects::Effect { kind: crate::effects::EffectKind::Blur, intensity: 1.0 }];
+        });
+        assert!(at(80, 45)[0] > 90 && at(80, 45)[2] > 90 && at(5, 45) == RED);
+    }
+
+    /// Red, green, blue, played backwards at twice the speed, with a mask on
+    /// an overlay of the same file.
+    #[test]
+    fn a_reversed_clip_renders_from_its_end() {
+        use crate::video_track::{LaneKind, VideoTrack};
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/tests/fixtures/rgb-3s.mp4");
+        let info = media::probe(&path).unwrap();
+        let mut track = VideoTrack::default();
+        let media = track.add_media(path, info);
+        let clip = track.append(media).unwrap();
+        track.set_speed(clip, 2.0);
+        track.set_reversed(clip, true);
+        let over = track.add_to_lane(LaneKind::Video, media, 0.0).unwrap();
+        track.set_look(over, Look { mask: Some(Mask::default()), blend: BlendMode::Lighten, ..Look::default() });
+        let mut decoders = Decoders::new((160, 90), true);
+        for step in 0..45 {
+            let time = step as f64 / 30.0;
+            let canvas = decoders.render_with(&track.frame_plan(time), &track.overlays(time));
+            let main = [&canvas[2..3], &canvas[1..2], &canvas[0..1]].map(|c| c[0]);
+            let expected = 2 - (time / 0.5 + 0.01) as usize;
+            if (time % 0.5 - 0.25).abs() < 0.2 {
+                assert!((0..3).all(|c| (main[c] > 130) == (c == expected)), "{time}: {main:?}");
+            }
+            if time < 0.4 {
+                let middle = (45 * 160 + 80) * 4;
+                assert!(canvas[middle + 2] > 150 && canvas[middle] > 150, "red over blue at {time}");
+            }
+        }
+    }
+
+    /// How long a 1080p frame takes: `cargo test --release -p opencut-editor
+    /// frame_times -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn frame_times() {
+        let bgra: Vec<u8> = (0..1920 * 1080u32).flat_map(|n| (n.wrapping_mul(2_654_435_761) | 0xFF00_0000).to_le_bytes()).collect();
+        let frame = VideoFrame { width: 1920, height: 1080, bgra, time: 0.0 };
+        let time = |name: &str, work: &mut dyn FnMut(&mut VideoFrame)| {
+            // The best of a few: other programs only ever add to it.
+            let mut spent = std::time::Duration::MAX;
+            for _ in 0..10 {
+                let mut frame = frame.clone();
+                let start = std::time::Instant::now();
+                work(&mut frame);
+                spent = spent.min(start.elapsed());
+            }
+            println!("{name}: {:.1} ms", spent.as_secs_f64() * 1000.0);
+        };
+        for kind in crate::effects::EffectKind::ALL {
+            let effect = [crate::effects::Effect { kind, intensity: 1.0 }];
+            time(kind.label(), &mut |frame| crate::effects::apply(&effect, 0.1, frame));
+        }
+        let look = Look {
+            filter: Some(crate::look::Filter { kind: crate::look::FilterKind::Sepia, strength: 0.5 }),
+            ..Look::default()
+        };
+        time("Filter", &mut |frame| apply(&look, &mut frame.bgra, 1920));
+        let look = Look { color: crate::look::ColorAdjust { hue: 0.4, vignette: 0.5, ..Default::default() }, ..look };
+        time("Filter and hue", &mut |frame| apply(&look, &mut frame.bgra, 1920));
+        time("Background", &mut |frame| drop(blurred(frame, 1920, 1080, 1.0)));
+        for shape in crate::mask::MaskShape::ALL {
+            time(shape.label(), &mut |_| drop(Mask::new(shape).coverage(1920, 1080)));
+        }
+        for blend in [BlendMode::Normal, BlendMode::Overlay] {
+            let look = Look { rotation: 10.0, opacity: 0.8, blend, ..Look::default() };
+            let mut canvas = [90u8, 90, 90, 255].repeat(1920 * 1080);
+            let target = Target { center: (960.0, 540.0), size: (1920.0, 1080.0) };
+            time(blend.label(), &mut |frame| paste(&mut canvas, 1920, 1080, frame, target, &look));
         }
     }
 }

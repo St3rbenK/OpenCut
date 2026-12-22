@@ -1,10 +1,12 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ElementId, Entity, IntoElement, MouseButton, Pixels, Point, Render,
+    AnyElement, App, ElementId, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Pixels, Point, Render,
     SharedString, Window, anchored, deferred, div, prelude::*, px,
 };
 
+use super::{POPOVER_CONTEXT, icon_view, leave_field};
+use crate::assets::Icon;
 use crate::theme::ActiveTheme;
 
 type SelectHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -18,6 +20,7 @@ pub(crate) enum ContextMenuItemVariant {
 pub(crate) enum ContextMenuItem {
     Entry {
         label: SharedString,
+        icon: Option<Icon>,
         shortcut: Option<SharedString>,
         checked: Option<bool>,
         disabled: bool,
@@ -32,6 +35,7 @@ impl ContextMenuItem {
     pub(crate) fn entry(label: impl Into<SharedString>) -> Self {
         Self::Entry {
             label: label.into(),
+            icon: None,
             shortcut: None,
             checked: None,
             disabled: false,
@@ -55,6 +59,13 @@ impl ContextMenuItem {
         } = &mut self
         {
             *item_shortcut = Some(shortcut.into());
+        }
+        self
+    }
+
+    pub(crate) fn icon(mut self, icon: Icon) -> Self {
+        if let Self::Entry { icon: item_icon, .. } = &mut self {
+            *item_icon = Some(icon);
         }
         self
     }
@@ -107,6 +118,8 @@ impl ContextMenuItem {
 pub(crate) struct ContextMenu {
     items: Vec<ContextMenuItem>,
     position: Option<Point<Pixels>>,
+    /// Has the keyboard while open, for Escape.
+    focus: Option<FocusHandle>,
 }
 
 impl ContextMenu {
@@ -114,7 +127,21 @@ impl ContextMenu {
         Self {
             items: items.into_iter().collect(),
             position: None,
+            focus: None,
         }
+    }
+
+    /// Opens with these entries at a place in the window, for menus made for
+    /// what was clicked: keep one `ContextMenu` per panel, drawn as its
+    /// child.
+    pub(crate) fn show(
+        &mut self,
+        items: impl IntoIterator<Item = ContextMenuItem>,
+        position: Point<Pixels>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.items = items.into_iter().collect();
+        self.open(position, cx);
     }
 
     fn open(&mut self, position: Point<Pixels>, cx: &mut gpui::Context<Self>) {
@@ -122,8 +149,11 @@ impl ContextMenu {
         cx.notify();
     }
 
-    fn close(&mut self, cx: &mut gpui::Context<Self>) {
+    fn close(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         self.position = None;
+        if self.focus.take().is_some_and(|focus| focus.is_focused(window)) {
+            leave_field(window, cx);
+        }
         cx.notify();
     }
 
@@ -141,7 +171,7 @@ impl ContextMenu {
         }
 
         let on_select = Rc::clone(on_select);
-        self.close(cx);
+        self.close(window, cx);
         on_select(window, cx);
     }
 }
@@ -152,8 +182,19 @@ impl Render for ContextMenu {
             return div().into_any_element();
         };
 
+        let focus = self.focus.get_or_insert_with(|| {
+            let focus = cx.focus_handle();
+            let taken = focus.clone();
+            window.defer(cx, move |window, _| window.focus(&taken));
+            focus
+        });
+        let focus = focus.clone();
         let theme = window.theme();
         let colors = theme.colors;
+        // Room before the words only if something is drawn there.
+        let marked = self.items.iter().any(|item| {
+            matches!(item, ContextMenuItem::Entry { icon, checked, .. } if icon.is_some() || checked.is_some())
+        });
         let items = self
             .items
             .iter()
@@ -162,6 +203,7 @@ impl Render for ContextMenu {
                 match item {
                     ContextMenuItem::Entry {
                         label,
+                        icon,
                         shortcut,
                         checked,
                         disabled,
@@ -199,12 +241,20 @@ impl Render for ContextMenu {
                                         cx.stop_propagation();
                                     }))
                             })
-                            .child(
-                                div()
-                                    .w(px(12.0))
-                                    .text_center()
-                                    .child(if checked == &Some(true) { "✓" } else { "" }),
-                            )
+                            .when(marked, |this| {
+                                let soft = if *variant == ContextMenuItemVariant::Destructive {
+                                    foreground
+                                } else {
+                                    colors.muted_foreground
+                                };
+                                this.child(
+                                    div().flex_none().size(px(14.0)).children(match (*checked, *icon) {
+                                        (Some(true), _) => Some(icon_view(Icon::Check, 14., colors.primary)),
+                                        (_, Some(icon)) => Some(icon_view(icon, 14., soft)),
+                                        _ => None,
+                                    }),
+                                )
+                            })
                             .child(div().flex_1().child(label.clone()))
                             .when_some(shortcut.clone(), |this, shortcut| {
                                 this.child(
@@ -251,7 +301,15 @@ impl Render for ContextMenu {
                         .border_1()
                         .border_color(colors.foreground.opacity(0.1))
                         .shadow_md()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
+                        .key_context(POPOVER_CONTEXT)
+                        .track_focus(&focus)
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.close(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close(window, cx)))
                         .children(items),
                 ),
         )

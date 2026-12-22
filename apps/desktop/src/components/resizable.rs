@@ -101,20 +101,20 @@ impl Render for ResizablePanelGroup {
             .items_center()
             .justify_center()
             .when(orientation == Orientation::Horizontal, |this| {
-                this.w(px(5.0)).h_full().cursor_col_resize().child(
+                this.w(px(6.0)).h_full().cursor_col_resize().child(
                     div()
                         .w(px(1.0))
                         .h_full()
-                        .bg(colors.border)
+                        .bg(gpui::transparent_black())
                         .group_hover("resizable", |style| style.bg(colors.ring)),
                 )
             })
             .when(orientation == Orientation::Vertical, |this| {
-                this.h(px(5.0)).w_full().cursor_row_resize().child(
+                this.h(px(6.0)).w_full().cursor_row_resize().child(
                     div()
                         .h(px(1.0))
                         .w_full()
-                        .bg(colors.border)
+                        .bg(gpui::transparent_black())
                         .group_hover("resizable", |style| style.bg(colors.ring)),
                 )
             })

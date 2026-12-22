@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 
 use ffmpeg_next as ffmpeg;
@@ -21,13 +22,22 @@ pub struct VideoFrame {
 /// How far ahead decoding forward beats seeking to a keyframe.
 const FORWARD_LIMIT: f64 = 2.0;
 
+/// Decoded frames kept to play backwards from: about a second of 1080p.
+/// More would mean fewer trips back to a keyframe, but phones run this too.
+const BACKWARD_BYTES: usize = 96 << 20;
+/// And at least this many, however large.
+const BACKWARD_FRAMES: usize = 6;
+
 pub struct VideoDecoder {
     source: Source,
     max_size: (u32, u32),
     upscale: bool,
     cover: bool,
-    scaler: Option<(scaling::Context, u32, u32)>,
+    scaler: Scaler,
 }
+
+/// A scaler, and the size of what it takes in.
+type Scaler = Option<(scaling::Context, u32, u32)>;
 
 enum Source {
     Stream(Box<Stream>),
@@ -50,7 +60,14 @@ struct Stream {
     current: Option<(f64, ffmpeg::frame::Video)>,
     /// A frame decoded past the last request, kept for the next one.
     pending: Option<(f64, ffmpeg::frame::Video)>,
+    /// The file has been read to its end, though pictures may still come.
     at_end: bool,
+    /// The last picture has come.
+    drained: bool,
+    /// For playing backwards: the frames leading up to the last request,
+    /// already scaled down, which keeps more of them.
+    backward: Option<VecDeque<(f64, ffmpeg::frame::Video)>>,
+    shrinker: Scaler,
 }
 
 impl VideoDecoder {
@@ -86,6 +103,22 @@ impl VideoDecoder {
         self
     }
 
+    /// Never scales frames past their own size, even to cover: for pictures
+    /// that are cut and resized afterwards.
+    pub fn without_upscale(mut self) -> Self {
+        self.upscale = false;
+        self
+    }
+
+    /// Expects ever earlier times: decodes a stretch of frames at once and
+    /// shows them last to first, instead of seeking for every one.
+    pub fn with_backward(mut self) -> Self {
+        if let Source::Stream(stream) = &mut self.source {
+            stream.backward = Some(VecDeque::new());
+        }
+        self
+    }
+
     /// The frame on screen at `time` seconds into the file.
     pub fn frame_at(&mut self, time: f64) -> Result<Option<VideoFrame>, Error> {
         let (max_size, upscale, cover) = (self.max_size, self.upscale, self.cover);
@@ -103,21 +136,31 @@ impl VideoDecoder {
             }
             Source::Stream(stream) => {
                 let (turns, mirrored) = (stream.turns, stream.mirrored);
-                let Some((time, frame)) = stream.frame_at(time)? else {
+                let shown = if stream.backward.is_some() {
+                    stream.frame_backward(time, size)?
+                } else {
+                    stream.frame_at(time)?
+                };
+                let Some((time, frame)) = shown else {
                     return Ok(None);
                 };
-                let shown = if turns % 2 == 1 {
-                    size(frame.height(), frame.width())
-                } else {
-                    size(frame.width(), frame.height())
-                };
-                let mut shown = convert(&mut self.scaler, frame, shown, turns, mirrored, time)?;
-                if has_alpha(frame.format()) {
-                    premultiply(&mut shown.bgra);
-                }
-                Ok(Some(shown))
+                finish(&mut self.scaler, frame, size, turns, mirrored, time).map(Some)
             }
         }
+    }
+
+    /// The picture at or before `time` that decodes by itself: far quicker
+    /// than `frame_at` for scattered times, but it may be seconds early.
+    pub fn keyframe_at(&mut self, time: f64) -> Result<Option<VideoFrame>, Error> {
+        let (max_size, upscale, cover) = (self.max_size, self.upscale, self.cover);
+        let size = |width, height| output_size((width, height), max_size, upscale, cover);
+        let Source::Stream(stream) = &mut self.source else {
+            return self.frame_at(time);
+        };
+        let Some((time, frame)) = stream.keyframe_at(time)? else {
+            return Ok(None);
+        };
+        finish(&mut self.scaler, &frame, size, stream.turns, stream.mirrored, time).map(Some)
     }
 }
 
@@ -151,7 +194,105 @@ impl Stream {
             current: None,
             pending: None,
             at_end: false,
+            drained: false,
+            backward: None,
+            shrinker: None,
         })
+    }
+
+    /// `frame_at` from the frames kept, decoding the stretch that ends at
+    /// `time` when it isn't among them.
+    fn frame_backward(
+        &mut self,
+        time: f64,
+        shown_size: impl Fn(u32, u32) -> (u32, u32),
+    ) -> Result<Option<(f64, &ffmpeg::frame::Video)>, Error> {
+        let time = time.max(0.0);
+        // Left in place empty, to go on backwards after an error.
+        let mut kept = self.backward.replace(VecDeque::new()).unwrap_or_default();
+        let covered = kept.front().is_some_and(|(first, _)| *first <= time + 1e-3)
+            && kept.back().is_some_and(|(last, _)| time < *last || self.drained);
+        if !covered {
+            let near = !self.drained
+                && kept.back().is_some_and(|(last, _)| time >= *last && time < last + FORWARD_LIMIT);
+            let mut from = f64::NEG_INFINITY;
+            if !near {
+                // Back to a keyframe about as far as the frames that fit.
+                let (room, frame_time) = match (kept.front(), kept.back()) {
+                    (Some((first, _)), Some((last, frame))) if kept.len() > 1 => (
+                        (BACKWARD_BYTES / frame_bytes(frame).max(1)).clamp(BACKWARD_FRAMES, 90),
+                        (last - first) / (kept.len() - 1) as f64,
+                    ),
+                    _ => (BACKWARD_FRAMES, 1.0 / 30.0),
+                };
+                kept.clear();
+                from = time - room as f64 * frame_time;
+                seek(&mut self.input, from.max(0.0) + self.start)?;
+                self.decoder.flush();
+                (self.at_end, self.drained) = (false, false);
+            }
+            let mut size: usize = kept.iter().map(|(_, frame)| frame_bytes(frame)).sum();
+            // Up to one frame past `time`, to know how long the last lasts.
+            // Those on the way from the keyframe wouldn't fit: only the last
+            // one is needed, being on screen when the kept ones begin.
+            let mut skipped = None;
+            loop {
+                let next = self.decode_next()?;
+                let t = next.as_ref().map(|(t, _)| *t);
+                if t.is_some_and(|t| t < from) {
+                    skipped = next;
+                    continue;
+                }
+                for (t, frame) in skipped.take().into_iter().chain(next) {
+                    let frame = self.shrunk(frame, &shown_size);
+                    size += frame_bytes(&frame);
+                    kept.push_back((t, frame));
+                }
+                while size > BACKWARD_BYTES && kept.len() > BACKWARD_FRAMES {
+                    size -= kept.pop_front().map_or(0, |(_, frame)| frame_bytes(&frame));
+                }
+                if t.is_none_or(|t| t > time + 1e-3) {
+                    break;
+                }
+            }
+        }
+        let kept = self.backward.insert(kept);
+        let index = kept.partition_point(|(t, _)| *t <= time + 1e-3).saturating_sub(1);
+        Ok(kept.get(index).map(|(time, frame)| (*time, frame)))
+    }
+
+    /// `frame` in its own format at the size it is shown at, if that is
+    /// smaller.
+    fn shrunk(&mut self, frame: ffmpeg::frame::Video, size: impl Fn(u32, u32) -> (u32, u32)) -> ffmpeg::frame::Video {
+        let (width, height) = unturned(&frame, size, self.turns);
+        if width >= frame.width() || height >= frame.height() {
+            return frame;
+        }
+        let mut small = ffmpeg::frame::Video::empty();
+        // Not every format can be scaled to itself; those stay as they are.
+        let format = frame.format();
+        let done = scaler(&mut self.shrinker, &frame, format, (width, height))
+            .and_then(|scaler| scaler.run(&frame, &mut small));
+        if done.is_ok() { small } else { frame }
+    }
+
+    /// Decodes only the keyframe at or before `time`.
+    fn keyframe_at(&mut self, time: f64) -> Result<Option<(f64, ffmpeg::frame::Video)>, Error> {
+        self.current = None;
+        self.pending = None;
+        self.backward = self.backward.take().map(|_| VecDeque::new());
+        // Just past it, to find a keyframe right there.
+        seek(&mut self.input, time.max(0.0) + 1e-3 + self.start)?;
+        self.decoder.flush();
+        let key = |(stream, packet): &(ffmpeg::Stream, ffmpeg::Packet)| stream.index() == self.stream && packet.is_key();
+        let Some((_, packet)) = self.input.packets().find(key) else {
+            return Ok(None);
+        };
+        self.decoder.send_packet(&packet)?;
+        // Nothing more is coming: it gives the picture out at once.
+        self.decoder.send_eof()?;
+        (self.at_end, self.drained) = (true, false);
+        self.decode_next()
     }
 
     /// The frame on screen at `time` seconds into the file.
@@ -168,7 +309,7 @@ impl Stream {
             self.decoder.flush();
             self.current = None;
             self.pending = None;
-            self.at_end = false;
+            (self.at_end, self.drained) = (false, false);
         }
 
         loop {
@@ -196,6 +337,7 @@ impl Stream {
                 return Ok(Some((pts as f64 * self.time_base - self.start, frame)));
             }
             if self.at_end {
+                self.drained = true;
                 return Ok(None);
             }
             match self.input.packets().find(|(stream, _)| stream.index() == self.stream) {
@@ -222,6 +364,56 @@ fn output_size(source: (u32, u32), max: (u32, u32), upscale: bool, cover: bool) 
     (even(source.0), even(source.1))
 }
 
+/// The size `frame` is scaled to before it is turned upright.
+fn unturned(frame: &ffmpeg::frame::Video, size: impl Fn(u32, u32) -> (u32, u32), turns: u8) -> (u32, u32) {
+    if turns % 2 == 1 {
+        let (width, height) = size(frame.height(), frame.width());
+        (height, width)
+    } else {
+        size(frame.width(), frame.height())
+    }
+}
+
+/// The scaler for `frame`, kept for as long as frames stay alike.
+fn scaler<'a>(
+    slot: &'a mut Scaler,
+    frame: &ffmpeg::frame::Video,
+    format: Pixel,
+    size: (u32, u32),
+) -> Result<&'a mut scaling::Context, Error> {
+    let (width, height) = (frame.width(), frame.height());
+    let kept = matches!(slot, Some((s, w, h)) if *w == width && *h == height && s.input().format == frame.format());
+    if !kept {
+        *slot = None;
+        let context =
+            scaling::Context::get(frame.format(), width, height, format, size.0, size.1, Flags::BILINEAR)?;
+        *slot = Some((context, width, height));
+    }
+    Ok(&mut slot.as_mut().expect("just built").0)
+}
+
+/// A decoded frame as it is shown.
+fn finish(
+    slot: &mut Scaler,
+    frame: &ffmpeg::frame::Video,
+    size: impl Fn(u32, u32) -> (u32, u32),
+    turns: u8,
+    mirrored: bool,
+    time: f64,
+) -> Result<VideoFrame, Error> {
+    let (width, height) = unturned(frame, size, turns);
+    let size = if turns % 2 == 1 { (height, width) } else { (width, height) };
+    let mut shown = convert(slot, frame, size, turns, mirrored, time)?;
+    if has_alpha(frame.format()) {
+        premultiply(&mut shown.bgra);
+    }
+    Ok(shown)
+}
+
+fn frame_bytes(frame: &ffmpeg::frame::Video) -> usize {
+    (0..frame.planes()).map(|plane| frame.data(plane).len()).sum()
+}
+
 fn has_alpha(format: Pixel) -> bool {
     // SAFETY: descriptors are FFmpeg's own static data.
     format
@@ -242,32 +434,16 @@ fn premultiply(bgra: &mut [u8]) {
 /// `frame` as BGRA, `size` big once mirrored (if asked) and turned `turns`
 /// quarters clockwise.
 fn convert(
-    slot: &mut Option<(scaling::Context, u32, u32)>,
+    slot: &mut Scaler,
     frame: &ffmpeg::frame::Video,
     size: (u32, u32),
     turns: u8,
     mirrored: bool,
     time: f64,
 ) -> Result<VideoFrame, Error> {
-    let (source_width, source_height) = (frame.width(), frame.height());
     let (width, height) = if turns % 2 == 1 { (size.1, size.0) } else { size };
-    let rebuild = !matches!(&slot, Some((s, w, h))
-        if *w == source_width && *h == source_height && s.input().format == frame.format());
-    if rebuild {
-        let context = scaling::Context::get(
-            frame.format(),
-            source_width,
-            source_height,
-            Pixel::BGRA,
-            width,
-            height,
-            Flags::BILINEAR,
-        )?;
-        *slot = Some((context, source_width, source_height));
-    }
-    let (scaler, _, _) = slot.as_mut().expect("scaler was just built");
     let mut output = ffmpeg::frame::Video::empty();
-    scaler.run(frame, &mut output)?;
+    scaler(slot, frame, Pixel::BGRA, (width, height))?.run(frame, &mut output)?;
 
     let stride = output.stride(0);
     let row = width as usize * 4;

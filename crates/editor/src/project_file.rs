@@ -15,7 +15,9 @@ use crate::video_track::{MediaId, VideoTrack};
 pub const EXTENSION: &str = "opencut";
 const FORMAT: &str = "opencut-project";
 /// 2: looks, freeze frames, photos and more transitions.
-const VERSION: u32 = 2;
+/// 3: effects, animations, keyframes, masks, crops, blending, filters,
+/// backgrounds, reversed clips, and hidden, locked and named tracks.
+const VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -202,6 +204,54 @@ mod tests {
         let mut captions = loaded.state.captions;
         let id = captions.add_caption(30.0);
         assert!(state.captions.get(id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A project as version 2 wrote it opens looking and sounding the same.
+    #[test]
+    fn version_2_projects_open_unchanged() {
+        let dir = temp("version-2");
+        let path = dir.join("old.opencut");
+        let state = sample(&fixture());
+        save(&path, &state, None).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["version"] = 2.into();
+        json["video"].as_object_mut().unwrap().remove("main");
+        assert!(json["video"].as_object_mut().unwrap().remove("master_volume").is_some());
+        let forget = |value: &mut serde_json::Value, names: &[&str]| {
+            for name in names {
+                assert!(value.as_object_mut().unwrap().remove(*name).is_some(), "{name}");
+            }
+        };
+        let clip = |value: &mut serde_json::Value| {
+            forget(value, &["reversed", "effects", "animations", "keyframes", "sound", "phase"]);
+            forget(&mut value["look"], &["filter", "crop", "mask", "blend"]);
+            forget(&mut value["look"]["color"], &["hue", "highlights", "shadows", "tint"]);
+        };
+        for value in json["video"]["clips"].as_array_mut().unwrap() {
+            forget(value, &["background"]);
+            clip(value);
+        }
+        for lane in json["video"]["lanes"].as_array_mut().unwrap() {
+            forget(lane, &["hidden", "locked", "name", "volume"]);
+            for value in lane["clips"].as_array_mut().unwrap() {
+                forget(value, &["frozen"]);
+                clip(value);
+            }
+        }
+        for track in ["captions", "texts"] {
+            for item in json[track]["captions"].as_array_mut().unwrap() {
+                forget(item, &["phase"]);
+            }
+        }
+        std::fs::write(&path, json.to_string()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.state.same_content(&state));
+        // A version 3 file from before tracks had a volume.
+        json["version"] = 3.into();
+        json["video"]["main"] = serde_json::json!({"hidden": false, "muted": false, "locked": false, "name": ""});
+        std::fs::write(&path, json.to_string()).unwrap();
+        assert!(load(&path).unwrap().state.same_content(&state));
         let _ = std::fs::remove_dir_all(dir);
     }
 

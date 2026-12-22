@@ -22,7 +22,6 @@ pub(crate) struct Update {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
-    html_url: String,
     draft: bool,
     #[serde(default)]
     assets: Vec<Asset>,
@@ -59,25 +58,23 @@ fn installer_suffix() -> &'static str {
     }
 }
 
-/// The newest release above `current`, from the API's JSON.
+/// The newest release above `current` that has a file for this system (the
+/// Mac's can join a release hours later), from the API's JSON.
 fn newest(json: &str, current: &str) -> Option<Update> {
     let releases: Vec<Release> = serde_json::from_str(json).ok()?;
-    let release = releases
+    releases
         .into_iter()
         .filter(|release| !release.draft && release.tag_name.starts_with(TAG_PREFIX))
-        .max_by_key(|release| parse(&release.tag_name))?;
-    if parse(&release.tag_name) <= parse(current) {
-        return None;
-    }
-    let url = release
-        .assets
-        .iter()
-        .find(|asset| asset.name.ends_with(installer_suffix()))
-        .map_or(release.html_url.clone(), |asset| asset.browser_download_url.clone());
-    Some(Update {
-        version: release.tag_name.trim_start_matches(TAG_PREFIX).to_string(),
-        url,
-    })
+        .filter(|release| parse(&release.tag_name) > parse(current))
+        .filter_map(|release| {
+            let file = release.assets.iter().find(|asset| asset.name.ends_with(installer_suffix()))?;
+            Some((parse(&release.tag_name), Update {
+                version: release.tag_name.trim_start_matches(TAG_PREFIX).to_string(),
+                url: file.browser_download_url.clone(),
+            }))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, update)| update)
 }
 
 /// Asks GitHub (blocking; run it in the background). Any failure, like
@@ -101,20 +98,24 @@ mod tests {
         {"tag_name": "desktop-v0.10.0", "html_url": "https://x/0.10.0", "draft": false, "assets": [
             {"name": "OpenCut-0.10.0-macos-universal.dmg", "browser_download_url": "https://x/a.dmg"},
             {"name": "OpenCut-0.10.0-windows-x86_64-setup.exe", "browser_download_url": "https://x/a.exe"},
-            {"name": "OpenCut-0.10.0-windows-x86_64.zip", "browser_download_url": "https://x/a.zip"}
+            {"name": "OpenCut-0.10.0-windows-x86_64.zip", "browser_download_url": "https://x/a.zip"},
+            {"name": "OpenCut-0.10.0-linux-x86_64.tar.gz", "browser_download_url": "https://x/a.tar.gz"}
         ]},
         {"tag_name": "desktop-v0.9.0", "html_url": "https://x/0.9.0", "draft": false, "assets": []},
-        {"tag_name": "desktop-v0.11.0", "html_url": "https://x/0.11.0", "draft": true, "assets": []}
+        {"tag_name": "desktop-v0.11.0", "html_url": "https://x/0.11.0", "draft": true, "assets": []},
+        {"tag_name": "desktop-v0.12.0", "html_url": "https://x/0.12.0", "draft": false, "assets": []}
     ]"#;
 
     #[test]
     fn finds_the_newest_published_release() {
         let update = newest(RELEASES, "0.8.0").unwrap();
-        assert_eq!(update.version, "0.10.0", "0.10 beats 0.9; drafts don't count");
+        assert_eq!(update.version, "0.10.0", "0.10 beats 0.9; drafts and releases without a file for this system don't count");
         if cfg!(target_os = "macos") {
             assert_eq!(update.url, "https://x/a.dmg");
         } else if cfg!(target_os = "windows") {
             assert_eq!(update.url, "https://x/a.exe");
+        } else {
+            assert_eq!(update.url, "https://x/a.tar.gz");
         }
     }
 

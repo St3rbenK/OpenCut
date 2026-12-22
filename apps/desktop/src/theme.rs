@@ -1,4 +1,4 @@
-use std::{f32::consts::PI, sync::OnceLock};
+use std::{f32::consts::PI, sync::{OnceLock, atomic::{AtomicU8, Ordering}}};
 
 use gpui::{rems, Hsla, Rems, Rgba, Window, WindowAppearance};
 
@@ -35,6 +35,14 @@ pub struct SemanticColors {
     pub sidebar_accent_foreground: Hsla,
     pub sidebar_border: Hsla,
     pub sidebar_ring: Hsla,
+    /// The space around the panels.
+    pub gutter: Hsla,
+    /// One color per kind of track, for its clips and its icon.
+    pub track_video: Hsla,
+    pub track_overlay: Hsla,
+    pub track_audio: Hsla,
+    pub track_text: Hsla,
+    pub track_caption: Hsla,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,77 +70,89 @@ impl Theme {
         Self {
             colors: SemanticColors {
                 background: oklch(1.0, 0.0, 0.0),
-                foreground: oklch(0.145, 0.0, 0.0),
+                foreground: oklch(0.22, 0.02, 300.0),
                 card: oklch(1.0, 0.0, 0.0),
-                card_foreground: oklch(0.145, 0.0, 0.0),
+                card_foreground: oklch(0.22, 0.02, 300.0),
                 popover: oklch(1.0, 0.0, 0.0),
-                popover_foreground: oklch(0.145, 0.0, 0.0),
-                primary: oklch(0.205, 0.0, 0.0),
-                primary_foreground: oklch(0.985, 0.0, 0.0),
-                secondary: oklch(0.97, 0.0, 0.0),
-                secondary_foreground: oklch(0.205, 0.0, 0.0),
-                muted: oklch(0.97, 0.0, 0.0),
-                muted_foreground: oklch(0.556, 0.0, 0.0),
-                accent: oklch(0.97, 0.0, 0.0),
-                accent_foreground: oklch(0.205, 0.0, 0.0),
-                destructive: oklch(0.577, 0.245, 27.325),
-                border: oklch(0.922, 0.0, 0.0),
-                input: oklch(0.922, 0.0, 0.0),
-                ring: oklch(0.708, 0.0, 0.0),
-                chart_1: oklch(0.87, 0.0, 0.0),
-                chart_2: oklch(0.556, 0.0, 0.0),
-                chart_3: oklch(0.439, 0.0, 0.0),
-                chart_4: oklch(0.371, 0.0, 0.0),
-                chart_5: oklch(0.269, 0.0, 0.0),
-                sidebar: oklch(0.985, 0.0, 0.0),
-                sidebar_foreground: oklch(0.145, 0.0, 0.0),
-                sidebar_primary: oklch(0.205, 0.0, 0.0),
-                sidebar_primary_foreground: oklch(0.985, 0.0, 0.0),
-                sidebar_accent: oklch(0.97, 0.0, 0.0),
-                sidebar_accent_foreground: oklch(0.205, 0.0, 0.0),
-                sidebar_border: oklch(0.922, 0.0, 0.0),
-                sidebar_ring: oklch(0.708, 0.0, 0.0),
+                popover_foreground: oklch(0.22, 0.02, 300.0),
+                primary: oklch(0.6, 0.19, 38.0),
+                primary_foreground: oklch(1.0, 0.0, 0.0),
+                secondary: oklch(0.955, 0.006, 300.0),
+                secondary_foreground: oklch(0.22, 0.02, 300.0),
+                muted: oklch(0.955, 0.006, 300.0),
+                muted_foreground: oklch(0.52, 0.018, 300.0),
+                accent: oklch(0.93, 0.012, 300.0),
+                accent_foreground: oklch(0.22, 0.02, 300.0),
+                destructive: oklch(0.56, 0.22, 20.0),
+                border: oklch(0.9, 0.008, 300.0),
+                input: oklch(0.88, 0.01, 300.0),
+                ring: oklch(0.6, 0.19, 38.0),
+                chart_1: oklch(0.62, 0.1, 285.0),
+                chart_2: oklch(0.6, 0.13, 255.0),
+                chart_3: oklch(0.62, 0.11, 165.0),
+                chart_4: oklch(0.66, 0.15, 55.0),
+                chart_5: oklch(0.6, 0.15, 345.0),
+                sidebar: oklch(1.0, 0.0, 0.0),
+                sidebar_foreground: oklch(0.22, 0.02, 300.0),
+                sidebar_primary: oklch(0.6, 0.19, 38.0),
+                sidebar_primary_foreground: oklch(1.0, 0.0, 0.0),
+                sidebar_accent: oklch(0.955, 0.006, 300.0),
+                sidebar_accent_foreground: oklch(0.22, 0.02, 300.0),
+                sidebar_border: oklch(0.9, 0.008, 300.0),
+                sidebar_ring: oklch(0.6, 0.19, 38.0),
+                gutter: oklch(0.92, 0.008, 300.0),
+                track_video: oklch(0.57, 0.1, 285.0),
+                track_overlay: oklch(0.55, 0.13, 255.0),
+                track_audio: oklch(0.55, 0.11, 165.0),
+                track_text: oklch(0.6, 0.15, 55.0),
+                track_caption: oklch(0.56, 0.15, 345.0),
             },
-            radius: rems(0.625),
+            radius: rems(0.375),
         }
     }
 
     fn dark() -> Self {
         Self {
             colors: SemanticColors {
-                background: oklch(0.145, 0.0, 0.0),
-                foreground: oklch(0.985, 0.0, 0.0),
-                card: oklch(0.205, 0.0, 0.0),
-                card_foreground: oklch(0.985, 0.0, 0.0),
-                popover: oklch(0.205, 0.0, 0.0),
-                popover_foreground: oklch(0.985, 0.0, 0.0),
-                primary: oklch(0.922, 0.0, 0.0),
-                primary_foreground: oklch(0.205, 0.0, 0.0),
-                secondary: oklch(0.269, 0.0, 0.0),
-                secondary_foreground: oklch(0.985, 0.0, 0.0),
-                muted: oklch(0.269, 0.0, 0.0),
-                muted_foreground: oklch(0.708, 0.0, 0.0),
-                accent: oklch(0.269, 0.0, 0.0),
-                accent_foreground: oklch(0.985, 0.0, 0.0),
-                destructive: oklch(0.704, 0.191, 22.216),
+                background: oklch(0.185, 0.012, 300.0),
+                foreground: oklch(0.95, 0.006, 300.0),
+                card: oklch(0.225, 0.013, 300.0),
+                card_foreground: oklch(0.95, 0.006, 300.0),
+                popover: oklch(0.27, 0.016, 300.0),
+                popover_foreground: oklch(0.95, 0.006, 300.0),
+                primary: oklch(0.72, 0.17, 40.0),
+                primary_foreground: oklch(0.18, 0.03, 40.0),
+                secondary: oklch(0.3, 0.016, 300.0),
+                secondary_foreground: oklch(0.95, 0.006, 300.0),
+                muted: oklch(0.3, 0.016, 300.0),
+                muted_foreground: oklch(0.7, 0.018, 300.0),
+                accent: oklch(0.34, 0.02, 300.0),
+                accent_foreground: oklch(0.95, 0.006, 300.0),
+                destructive: oklch(0.7, 0.19, 22.0),
                 border: oklch_with_alpha(1.0, 0.0, 0.0, 0.1),
                 input: oklch_with_alpha(1.0, 0.0, 0.0, 0.15),
-                ring: oklch(0.556, 0.0, 0.0),
-                chart_1: oklch(0.87, 0.0, 0.0),
-                chart_2: oklch(0.556, 0.0, 0.0),
-                chart_3: oklch(0.439, 0.0, 0.0),
-                chart_4: oklch(0.371, 0.0, 0.0),
-                chart_5: oklch(0.269, 0.0, 0.0),
-                sidebar: oklch(0.205, 0.0, 0.0),
-                sidebar_foreground: oklch(0.985, 0.0, 0.0),
-                sidebar_primary: oklch(0.488, 0.243, 264.376),
-                sidebar_primary_foreground: oklch(0.985, 0.0, 0.0),
-                sidebar_accent: oklch(0.269, 0.0, 0.0),
-                sidebar_accent_foreground: oklch(0.985, 0.0, 0.0),
+                ring: oklch(0.72, 0.17, 40.0),
+                chart_1: oklch(0.5, 0.09, 285.0),
+                chart_2: oklch(0.5, 0.11, 255.0),
+                chart_3: oklch(0.5, 0.085, 165.0),
+                chart_4: oklch(0.56, 0.13, 50.0),
+                chart_5: oklch(0.52, 0.13, 345.0),
+                sidebar: oklch(0.225, 0.013, 300.0),
+                sidebar_foreground: oklch(0.95, 0.006, 300.0),
+                sidebar_primary: oklch(0.72, 0.17, 40.0),
+                sidebar_primary_foreground: oklch(0.18, 0.03, 40.0),
+                sidebar_accent: oklch(0.3, 0.016, 300.0),
+                sidebar_accent_foreground: oklch(0.95, 0.006, 300.0),
                 sidebar_border: oklch_with_alpha(1.0, 0.0, 0.0, 0.1),
-                sidebar_ring: oklch(0.556, 0.0, 0.0),
+                sidebar_ring: oklch(0.72, 0.17, 40.0),
+                gutter: oklch(0.16, 0.01, 300.0),
+                track_video: oklch(0.5, 0.09, 285.0),
+                track_overlay: oklch(0.5, 0.11, 255.0),
+                track_audio: oklch(0.5, 0.085, 165.0),
+                track_text: oklch(0.56, 0.13, 50.0),
+                track_caption: oklch(0.52, 0.13, 345.0),
             },
-            radius: rems(0.625),
+            radius: rems(0.375),
         }
     }
 }
@@ -143,7 +163,57 @@ pub trait ActiveTheme {
 
 impl ActiveTheme for Window {
     fn theme(&self) -> &Theme {
-        Theme::for_appearance(self.appearance())
+        match ThemeChoice::current() {
+            ThemeChoice::Dark => Theme::for_appearance(WindowAppearance::Dark),
+            ThemeChoice::Light => Theme::for_appearance(WindowAppearance::Light),
+            ThemeChoice::System => Theme::for_appearance(self.appearance()),
+        }
+    }
+}
+
+/// The look the person picked. Dark at first: pictures are judged better
+/// with nothing bright around them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThemeChoice {
+    Dark,
+    Light,
+    System,
+}
+
+static CHOICE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+impl ThemeChoice {
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::System => "Same as the system",
+        }
+    }
+
+    fn file() -> std::path::PathBuf {
+        crate::paths::app_data_dir().join("theme.txt")
+    }
+
+    pub fn current() -> Self {
+        let stored = CHOICE.load(Ordering::Relaxed);
+        if let Some(choice) = Self::ALL.get(stored as usize) {
+            return *choice;
+        }
+        let saved = std::fs::read_to_string(Self::file()).unwrap_or_default();
+        let choice = Self::ALL.into_iter().find(|choice| choice.label() == saved.trim()).unwrap_or(Self::Dark);
+        CHOICE.store(choice as u8, Ordering::Relaxed);
+        choice
+    }
+
+    pub fn set(self) {
+        CHOICE.store(self as u8, Ordering::Relaxed);
+        let file = Self::file();
+        let _ = file.parent().map(std::fs::create_dir_all);
+        // Not saved, it still holds until the app closes.
+        let _ = std::fs::write(file, self.label());
     }
 }
 

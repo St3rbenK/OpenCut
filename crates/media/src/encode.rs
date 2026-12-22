@@ -15,6 +15,41 @@ use crate::{Error, init};
 const VIDEO_ENCODERS: [&str; 5] =
     ["h264_videotoolbox", "h264_mf", "h264_mediacodec", "libopenh264", "mpeg4"];
 
+/// HEVC only comes from the system; there is nothing to fall back to.
+const HEVC_ENCODERS: [&str; 3] = ["hevc_videotoolbox", "hevc_mf", "hevc_mediacodec"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+/// What goes in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Streams {
+    /// `None` writes only the sound, as an M4A.
+    pub video: Option<VideoCodec>,
+    /// Bits per second; `None` follows the settings' bits per pixel.
+    pub video_bit_rate: Option<u32>,
+    pub audio_bit_rate: u32,
+}
+
+impl Default for Streams {
+    fn default() -> Self {
+        Self { video: Some(VideoCodec::H264), video_bit_rate: None, audio_bit_rate: 192_000 }
+    }
+}
+
+/// Whether HEVC can be written here. Windows and phones list the encoder
+/// even without one installed, so this opens it once to see.
+pub fn hevc_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        init();
+        open_video(VideoCodec::Hevc, (1280, 720), 30, 4_000_000, true).is_ok()
+    })
+}
+
 #[cfg(target_os = "linux")]
 static OPENH264: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -62,6 +97,82 @@ fn open_openh264(size: (u32, u32), fps: i32, bit_rate: usize) -> Option<openh264
     Encoder::with_api_config(api()?, config).ok()
 }
 
+/// A video encoder ready for frames.
+struct OpenVideo {
+    encoder: VideoEncoder,
+    /// Not there for OpenH264, which isn't FFmpeg's.
+    codec: Option<ffmpeg::Codec>,
+    pixel: Pixel,
+    name: &'static str,
+}
+
+/// The first encoder of `codec` that opens with these settings.
+fn open_video(
+    codec: VideoCodec,
+    (width, height): (u32, u32),
+    fps: i32,
+    bit_rate: usize,
+    global_header: bool,
+) -> Result<OpenVideo, Error> {
+    let names: &[&'static str] = match codec {
+        VideoCodec::H264 => &VIDEO_ENCODERS,
+        VideoCodec::Hevc => &HEVC_ENCODERS,
+    };
+    for &name in names {
+        #[cfg(target_os = "linux")]
+        if name == "mpeg4" && width.max(height) <= 3840 && width.min(height) <= 2160 {
+            if let Some(encoder) = open_openh264((width, height), fps, bit_rate) {
+                let encoder = VideoEncoder::OpenH264(Box::new(encoder), Rational(1, fps));
+                return Ok(OpenVideo { encoder, codec: None, pixel: Pixel::YUV420P, name: "openh264" });
+            }
+        }
+        let Some(codec) = encoder::find_by_name(name) else {
+            continue;
+        };
+        let Ok(video_codec) = codec.video() else {
+            continue;
+        };
+        let supported: Vec<Pixel> = video_codec.formats().map(|f| f.collect()).unwrap_or_default();
+        let pixel = [Pixel::YUV420P, Pixel::NV12]
+            .into_iter()
+            .find(|pixel| supported.is_empty() || supported.contains(pixel))
+            .unwrap_or(Pixel::YUV420P);
+        let mut video = codec::context::Context::new_with_codec(codec)
+            .encoder()
+            .video()?;
+        video.set_width(width);
+        video.set_height(height);
+        video.set_format(pixel);
+        video.set_time_base(Rational(1, fps));
+        video.set_frame_rate(Some(Rational(fps, 1)));
+        video.set_gop(fps as u32 * 2);
+        video.set_max_b_frames(0);
+        video.set_bit_rate(bit_rate);
+        // MediaCodec gets its header in-band instead: for a global one
+        // FFmpeg encodes a dummy frame and flushes, and some encoders
+        // (Samsung's Exynos) emit nothing after that flush, which spins
+        // FFmpeg's encode loop forever. The MP4 muxer takes the SPS/PPS
+        // from the first packet.
+        if global_header && !name.ends_with("_mediacodec") {
+            video.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        let mut options = ffmpeg::Dictionary::new();
+        if name.ends_with("_videotoolbox") {
+            // Use Apple's software encoder when the hardware one can't
+            // take this size or isn't there.
+            options.set("allow_sw", "1");
+        }
+        if name.ends_with("_mediacodec") {
+            // Android's MediaCodec through the NDK, without a Java VM.
+            options.set("ndk_codec", "1");
+        }
+        if let Ok(encoder) = video.open_as_with(codec, options) {
+            return Ok(OpenVideo { encoder: VideoEncoder::Ffmpeg(encoder), codec: Some(codec), pixel, name });
+        }
+    }
+    Err(ffmpeg::Error::EncoderNotFound)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EncodeSettings {
     pub width: u32,
@@ -73,17 +184,14 @@ pub struct EncodeSettings {
     pub bits_per_pixel: f32,
 }
 
-/// Writes an MP4 from BGRA frames and interleaved stereo `f32` audio.
+/// Writes an MP4 from BGRA frames and interleaved stereo `f32` audio (or
+/// an M4A from the audio alone).
 /// Call [`Encoder::write_video`] and [`Encoder::write_audio`] in time
 /// order (roughly interleaved), then [`Encoder::finish`].
 pub struct Encoder {
     output: format::context::Output,
-    video: VideoEncoder,
+    video: Option<VideoStream>,
     size: (u32, u32),
-    video_stream: usize,
-    video_time_base: Rational,
-    scaler: scaling::Context,
-    frame_index: i64,
     audio: encoder::Audio,
     audio_stream: usize,
     audio_time_base: Rational,
@@ -91,99 +199,99 @@ pub struct Encoder {
     /// Samples waiting to fill an encoder frame (interleaved stereo).
     audio_pending: Vec<f32>,
     audio_samples: i64,
-    video_encoder_name: &'static str,
+}
+
+struct VideoStream {
+    encoder: VideoEncoder,
+    index: usize,
+    time_base: Rational,
+    scaler: scaling::Context,
+    frame_index: i64,
+    encoder_name: &'static str,
+}
+
+impl VideoStream {
+    fn add(
+        output: &mut format::context::Output,
+        opened: OpenVideo,
+        codec: VideoCodec,
+        (width, height): (u32, u32),
+        fps: i32,
+        bit_rate: usize,
+    ) -> Result<Self, Error> {
+        let mut stream = output.add_stream(opened.codec)?;
+        stream.set_time_base(Rational(1, fps));
+        match &opened.encoder {
+            VideoEncoder::Ffmpeg(video) => stream.set_parameters(video),
+            // The muxer takes the SPS/PPS from the first packet.
+            #[cfg(target_os = "linux")]
+            VideoEncoder::OpenH264(..) => unsafe {
+                // SAFETY: the stream's own parameters, just allocated.
+                let parameters = (*stream.as_mut_ptr()).codecpar;
+                (*parameters).codec_type = ffmpeg::ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
+                (*parameters).codec_id = ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264;
+                (*parameters).width = width as i32;
+                (*parameters).height = height as i32;
+                (*parameters).bit_rate = bit_rate as i64;
+            },
+        }
+        if codec == VideoCodec::Hevc {
+            // Apple's players only open HEVC under this name.
+            // SAFETY: the stream's own parameters, set just above.
+            unsafe { (*(*stream.as_mut_ptr()).codecpar).codec_tag = u32::from_le_bytes(*b"hvc1") };
+        }
+        let scaler = scaling::Context::get(
+            Pixel::BGRA,
+            width,
+            height,
+            opened.pixel,
+            width,
+            height,
+            Flags::BILINEAR,
+        )?;
+        Ok(Self {
+            encoder: opened.encoder,
+            index: stream.index(),
+            // The real one is known once the header is written.
+            time_base: Rational(1, fps),
+            scaler,
+            frame_index: 0,
+            encoder_name: opened.name,
+        })
+    }
 }
 
 impl Encoder {
     pub fn create(path: &Path, settings: EncodeSettings) -> Result<Self, Error> {
+        Self::create_with(path, settings, Streams::default())
+    }
+
+    /// Like `create`, choosing the codec, the bit rates, or sound alone.
+    pub fn create_with(path: &Path, settings: EncodeSettings, streams: Streams) -> Result<Self, Error> {
         init();
         let width = settings.width.max(2) & !1;
         let height = settings.height.max(2) & !1;
         let fps = settings.frame_rate.clamp(1, 120) as i32;
-        let mut output = format::output(path)?;
+        let mut output = match streams.video {
+            Some(_) => format::output(path)?,
+            None => format::output_as(path, "ipod")?,
+        };
         let global_header = output
             .format()
             .flags()
             .contains(format::Flags::GLOBAL_HEADER);
 
-        // Video: the first encoder that opens with these settings.
-        let bits = settings.bits_per_pixel.clamp(0.02, 1.0) as f64;
-        let bit_rate = ((width as f64 * height as f64 * fps as f64 * bits) as usize).clamp(500_000, 120_000_000);
-        let mut opened = None;
-        for name in VIDEO_ENCODERS {
-            #[cfg(target_os = "linux")]
-            if name == "mpeg4" && width.max(height) <= 3840 && width.min(height) <= 2160 {
-                if let Some(encoder) = open_openh264((width, height), fps, bit_rate) {
-                    let video = VideoEncoder::OpenH264(Box::new(encoder), Rational(1, fps));
-                    opened = Some((video, None, Pixel::YUV420P, "openh264"));
-                    break;
-                }
+        let mut video = match streams.video {
+            Some(codec) => {
+                let bits = settings.bits_per_pixel.clamp(0.02, 1.0) as f64;
+                let bit_rate = streams
+                    .video_bit_rate
+                    .map_or((width as f64 * height as f64 * fps as f64 * bits) as usize, |rate| rate as usize)
+                    .clamp(500_000, 120_000_000);
+                let opened = open_video(codec, (width, height), fps, bit_rate, global_header)?;
+                Some(VideoStream::add(&mut output, opened, codec, (width, height), fps, bit_rate)?)
             }
-            let Some(codec) = encoder::find_by_name(name) else {
-                continue;
-            };
-            let Ok(video_codec) = codec.video() else {
-                continue;
-            };
-            let supported: Vec<Pixel> = video_codec.formats().map(|f| f.collect()).unwrap_or_default();
-            let pixel = [Pixel::YUV420P, Pixel::NV12]
-                .into_iter()
-                .find(|pixel| supported.is_empty() || supported.contains(pixel))
-                .unwrap_or(Pixel::YUV420P);
-            let mut video = codec::context::Context::new_with_codec(codec)
-                .encoder()
-                .video()?;
-            video.set_width(width);
-            video.set_height(height);
-            video.set_format(pixel);
-            video.set_time_base(Rational(1, fps));
-            video.set_frame_rate(Some(Rational(fps, 1)));
-            video.set_gop(fps as u32 * 2);
-            video.set_max_b_frames(0);
-            video.set_bit_rate(bit_rate);
-            // MediaCodec gets its header in-band instead: for a global one
-            // FFmpeg encodes a dummy frame and flushes, and some encoders
-            // (Samsung's Exynos) emit nothing after that flush, which spins
-            // FFmpeg's encode loop forever. The MP4 muxer takes the SPS/PPS
-            // from the first packet.
-            if global_header && name != "h264_mediacodec" {
-                video.set_flags(codec::Flags::GLOBAL_HEADER);
-            }
-            let mut options = ffmpeg::Dictionary::new();
-            if name == "h264_videotoolbox" {
-                // Use Apple's software encoder when the hardware one can't
-                // take this size or isn't there.
-                options.set("allow_sw", "1");
-            }
-            if name == "h264_mediacodec" {
-                // Android's MediaCodec through the NDK, without a Java VM.
-                options.set("ndk_codec", "1");
-            }
-            if let Ok(encoder) = video.open_as_with(codec, options) {
-                opened = Some((VideoEncoder::Ffmpeg(encoder), Some(codec), pixel, name));
-                break;
-            }
-        }
-        let (video, video_codec, pixel, video_encoder_name) =
-            opened.ok_or(ffmpeg::Error::EncoderNotFound)?;
-        let video_stream = {
-            let mut stream = output.add_stream(video_codec)?;
-            stream.set_time_base(Rational(1, fps));
-            match &video {
-                VideoEncoder::Ffmpeg(video) => stream.set_parameters(video),
-                // The muxer takes the SPS/PPS from the first packet.
-                #[cfg(target_os = "linux")]
-                VideoEncoder::OpenH264(..) => unsafe {
-                    // SAFETY: the stream's own parameters, just allocated.
-                    let parameters = (*stream.as_mut_ptr()).codecpar;
-                    (*parameters).codec_type = ffmpeg::ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
-                    (*parameters).codec_id = ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264;
-                    (*parameters).width = width as i32;
-                    (*parameters).height = height as i32;
-                    (*parameters).bit_rate = bit_rate as i64;
-                },
-            }
-            stream.index()
+            None => None,
         };
 
         // Audio: FFmpeg's own AAC encoder.
@@ -196,7 +304,7 @@ impl Encoder {
         audio.set_format(Sample::F32(SampleType::Planar));
         audio.set_channel_layout(ChannelLayout::default(2));
         audio.set_time_base(Rational(1, rate));
-        audio.set_bit_rate(192_000);
+        audio.set_bit_rate(streams.audio_bit_rate as usize);
         if global_header {
             audio.set_flags(codec::Flags::GLOBAL_HEADER);
         }
@@ -211,40 +319,28 @@ impl Encoder {
 
         output.write_header()?;
         // The muxer may change the streams' time bases.
-        let video_time_base = output.stream(video_stream).unwrap().time_base();
+        if let Some(video) = &mut video {
+            video.time_base = output.stream(video.index).unwrap().time_base();
+        }
         let audio_time_base = output.stream(audio_stream).unwrap().time_base();
-
-        let scaler = scaling::Context::get(
-            Pixel::BGRA,
-            width,
-            height,
-            pixel,
-            width,
-            height,
-            Flags::BILINEAR,
-        )?;
 
         Ok(Self {
             output,
             video,
             size: (width, height),
-            video_stream,
-            video_time_base,
-            scaler,
-            frame_index: 0,
             audio,
             audio_stream,
             audio_time_base,
             audio_frame_size,
             audio_pending: Vec::new(),
             audio_samples: 0,
-            video_encoder_name,
         })
     }
 
-    /// The video encoder in use, e.g. `h264_videotoolbox`.
+    /// The video encoder in use, e.g. `h264_videotoolbox` ("aac" when
+    /// there is only sound).
     pub fn video_encoder_name(&self) -> &'static str {
-        self.video_encoder_name
+        self.video.as_ref().map_or("aac", |video| video.encoder_name)
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -254,6 +350,9 @@ impl Encoder {
     /// Adds the next frame: tightly packed BGRA at the output size.
     pub fn write_video(&mut self, bgra: &[u8]) -> Result<(), Error> {
         let (width, height) = self.size();
+        let Some(video) = &mut self.video else {
+            return Err(ffmpeg::Error::StreamNotFound);
+        };
         let mut source = ffmpeg::frame::Video::new(Pixel::BGRA, width, height);
         let stride = source.stride(0);
         let row = width as usize * 4;
@@ -262,12 +361,12 @@ impl Encoder {
             data[y * stride..y * stride + row].copy_from_slice(&bgra[y * row..(y + 1) * row]);
         }
         let mut frame = ffmpeg::frame::Video::empty();
-        self.scaler.run(&source, &mut frame)?;
-        let index = self.frame_index;
+        video.scaler.run(&source, &mut frame)?;
+        let index = video.frame_index;
         frame.set_pts(Some(index));
-        self.frame_index += 1;
-        match &mut self.video {
-            VideoEncoder::Ffmpeg(video) => video.send_frame(&frame)?,
+        video.frame_index += 1;
+        match &mut video.encoder {
+            VideoEncoder::Ffmpeg(encoder) => encoder.send_frame(&frame)?,
             #[cfg(target_os = "linux")]
             VideoEncoder::OpenH264(encoder, time_base) => {
                 use openh264::encoder::FrameType;
@@ -300,8 +399,8 @@ impl Encoder {
                 packet.set_pts(Some(index));
                 packet.set_dts(Some(index));
                 packet.set_duration(1);
-                packet.set_stream(self.video_stream);
-                packet.rescale_ts(*time_base, self.video_time_base);
+                packet.set_stream(video.index);
+                packet.rescale_ts(*time_base, video.time_base);
                 packet.write_interleaved(&mut self.output)?;
             }
         }
@@ -341,14 +440,14 @@ impl Encoder {
     }
 
     fn drain_video(&mut self) -> Result<(), Error> {
-        #[allow(irrefutable_let_patterns)]
-        let VideoEncoder::Ffmpeg(video) = &mut self.video else {
+        let Some(VideoStream { encoder: VideoEncoder::Ffmpeg(encoder), index, time_base, .. }) = &mut self.video
+        else {
             return Ok(());
         };
         let mut packet = ffmpeg::Packet::empty();
-        while video.receive_packet(&mut packet).is_ok() {
-            packet.set_stream(self.video_stream);
-            packet.rescale_ts(video.time_base(), self.video_time_base);
+        while encoder.receive_packet(&mut packet).is_ok() {
+            packet.set_stream(*index);
+            packet.rescale_ts(encoder.time_base(), *time_base);
             packet.write_interleaved(&mut self.output)?;
         }
         Ok(())
@@ -370,9 +469,8 @@ impl Encoder {
             let block = std::mem::take(&mut self.audio_pending);
             self.encode_audio(&block)?;
         }
-        #[allow(irrefutable_let_patterns)]
-        if let VideoEncoder::Ffmpeg(video) = &mut self.video {
-            video.send_eof()?;
+        if let Some(VideoStream { encoder: VideoEncoder::Ffmpeg(encoder), .. }) = &mut self.video {
+            encoder.send_eof()?;
         }
         self.drain_video()?;
         self.audio.send_eof()?;

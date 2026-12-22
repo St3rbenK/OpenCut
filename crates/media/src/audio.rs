@@ -8,6 +8,10 @@ use ffmpeg::software::resampling;
 
 use crate::{Error, init, seek, stream_start};
 
+/// Seconds decoded and thrown away before the moment sought: a coder needs
+/// what comes before to get a sound right, some of them quite a bit.
+const LEAD_IN: f64 = 0.1;
+
 /// Decodes a file's best audio stream to interleaved stereo `f32`.
 pub struct AudioDecoder {
     input: ffmpeg::format::context::Input,
@@ -51,8 +55,10 @@ impl AudioDecoder {
 
     /// Continues from `time` seconds into the file.
     pub fn seek(&mut self, time: f64) -> Result<(), Error> {
-        seek(&mut self.input, time.max(0.0) + self.start)?;
+        seek(&mut self.input, (time - LEAD_IN).max(0.0) + self.start)?;
         self.decoder.flush();
+        // It still holds the end of what was read before.
+        self.resampler = None;
         self.skip_until = time.max(0.0);
         self.at_end = false;
         Ok(())
@@ -65,10 +71,13 @@ impl AudioDecoder {
         loop {
             if self.decoder.receive_frame(&mut frame).is_ok() {
                 let time = frame.timestamp().or(frame.pts()).map(|pts| pts as f64 * self.time_base - self.start);
+                // The resampler gives out sound it held back first.
+                let late = self.resampler.as_ref().map(resampling::Delay::from);
+                let time = time.map(|time| time - late.map_or(0.0, |late| late.output as f64 / self.rate as f64));
                 let mut samples = self.resample(&frame)?;
                 if let Some(time) = time {
                     if time < self.skip_until {
-                        let skip = (((self.skip_until - time) * self.rate as f64) as usize * 2)
+                        let skip = (((self.skip_until - time) * self.rate as f64).round() as usize * 2)
                             .min(samples.len());
                         samples.drain(..skip);
                     }

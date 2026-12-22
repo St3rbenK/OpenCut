@@ -406,11 +406,12 @@ impl Session {
         }
         let decoders = self.preview.as_mut().expect("just made");
         let mut bgra = decoders.render_with(&self.video.frame_plan(time), &self.video.overlays(time));
-        self.painter.draw(
+        self.painter.draw_at(
             &mut bgra,
             size.0,
             size.1,
             self.captions.active_at(time).chain(self.texts.active_at(time)),
+            time,
         );
         // Android bitmaps want RGBA.
         for pixel in bgra.chunks_exact_mut(4) {

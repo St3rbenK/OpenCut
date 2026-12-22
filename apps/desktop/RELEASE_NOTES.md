@@ -1,18 +1,24 @@
 OpenCut desktop app, built with GPUI (100% Rust), decoding with FFmpeg.
 
 **New in this version**
-- **OpenCut for Linux** (x86_64).
-- **Photos** as clips (PNG, JPEG, WebP, BMP), any length, on the main track or as overlays with transparency.
-- **Zoom, rotation, opacity, mirror and flip** for every clip; drag the picture in the preview to move it.
-- **Color**: nine filters, plus brightness, contrast, saturation, temperature, fade and vignette.
-  One click gives every clip the same colors.
-- **Remove a green or blue background** (chroma key).
-- **Freeze frame** (F), **duplicate** (Ctrl/Cmd+D), **copy, cut and paste** clips, captions and text.
-- **Detach audio** (Ctrl/Cmd+Shift+D): a video's sound moves to its own audio track, in the same place.
-- **Seven more transitions**: flash white, wipe and slides in every direction, zoom, circle.
-- Portrait videos recorded on a phone now show upright.
-- Drop files on the window to import them; press **?** for the keyboard shortcuts.
-- The preview is bigger and fits the window.
+- **A new interface**: dark theme (light and system too), icons, a start screen, resizable panels, and
+  a full-screen preview (F). Freeze frame is now Shift+F.
+- **Library**: media, sounds, text styles, shapes, captions, effects, filters and transitions, with
+  previews on your own picture. Click or drag them to the timeline.
+- **Timeline**: pictures along the clips, several clips selected and moved together, clips dragged
+  between tracks, and tracks to lock, hide, mute, rename and reorder.
+- **13 effects, 21 filters**, masks, crop, blend modes, animations in, out and in a loop, and blurred or
+  colored backgrounds.
+- **Keyframes** for scale, position, rotation, opacity and volume, and clips played **backwards**.
+- **Text**: your computer's fonts, outline, shadow, 16 looks, 8 caption templates, animations, the spoken
+  word highlighted, find and replace.
+- **Sound**: noise reduction, even loudness, voice effects, equalizer, panning, beat markers,
+  voice-over recording, and volume per track.
+- **Export** a part of the timeline, a GIF, only the sound (M4A, WAV) or the current frame (PNG); HEVC
+  where the system can encode it.
+
+This is the first version with the new interface. Voice-over recording and the sound effects have had
+little testing with real microphones and recordings: please report what sounds wrong.
 
 Projects saved by this version don't open in older ones; older projects open here.
 
@@ -27,6 +33,7 @@ Projects saved by this version don't open in older ones; older projects open her
 - **Text and captions**: style several at once; import and export `.srt`.
 - **Auto captions** in 30 languages, from all tracks, one track or one clip. Runs on your computer;
   download a speech model (82, 264 or 539 MB) once.
+- **Photos**, green or blue screen removal, freeze frames, transitions, and detaching a video's sound.
 - **Undo / redo** for everything.
 - **Export**: MP4 up to 4K, choosing frame rate and quality, with the expected file size.
 

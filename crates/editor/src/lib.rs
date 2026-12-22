@@ -5,20 +5,39 @@
 
 use std::sync::OnceLock;
 
+pub mod animation;
 pub mod autocaption;
+pub mod backward_audio;
+pub mod beats;
 pub mod caption_render;
 pub mod captions;
+mod denoise;
+pub mod effects;
 pub mod export;
+pub mod fonts;
+mod fft;
+pub mod filmstrip;
 pub mod history;
+pub mod keyframes;
 pub mod look;
+pub mod mask;
+pub mod loudness;
 pub mod mixer;
 #[cfg(target_os = "linux")]
 pub mod openh264;
 pub mod paths;
+mod pixels;
 pub mod project_file;
+mod raster;
+pub mod record;
 pub mod render;
+pub mod shape;
+pub mod sound;
 pub mod stretch;
+pub mod text_animation;
+pub mod text_style;
 pub mod video_track;
+mod voice;
 
 static APP_VERSION: OnceLock<String> = OnceLock::new();
 

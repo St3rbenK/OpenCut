@@ -8,6 +8,13 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::fonts::{FontFamily, font_families};
+pub use crate::shape::{Shape, ShapeKind};
+pub use crate::text_animation::{TextAnimation, TextLoop, TextMotion};
+pub use crate::text_style::{CaptionTemplate, Highlight, TextAlign, TextPreset};
+use crate::shape::MAX_SHAPE_STROKE;
+use crate::text_animation::{MAX_MOTION, MIN_MOTION};
+
 pub type CaptionId = u64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +44,9 @@ pub const CAPTION_COLORS: [u32; 8] = [
 
 pub const MIN_FONT_SIZE: f32 = 12.0;
 pub const MAX_FONT_SIZE: f32 = 96.0;
+pub const MIN_TEXT_SCALE: f32 = 0.1;
+pub const MAX_TEXT_SCALE: f32 = 5.0;
+pub const MIN_WRAP_WIDTH: f32 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,6 +57,60 @@ pub struct CaptionStyle {
     pub italic: bool,
     pub background: bool,
     pub position: CaptionPosition,
+    pub font_family: FontFamily,
+    pub uppercase: bool,
+    // Measures of the text itself are in text sizes, so they grow with it.
+    /// Extra room between letters; negative pulls them together.
+    pub letter_spacing: f32,
+    /// 1 is the font's own.
+    pub line_spacing: f32,
+    pub align: TextAlign,
+    /// Widest a line may get before it wraps, as a share of the frame
+    /// inside its margins.
+    pub wrap_width: f32,
+    /// The outline around the letters; 0 for none.
+    pub stroke_width: f32,
+    pub stroke_color: u32,
+    pub shadow: bool,
+    pub shadow_color: u32,
+    pub shadow_distance: f32,
+    /// Degrees clockwise from the right: 90 falls straight down.
+    pub shadow_angle: f32,
+    pub shadow_blur: f32,
+    pub shadow_opacity: f32,
+    pub background_color: u32,
+    pub background_opacity: f32,
+    /// 0 for square corners, 1 for fully round ends.
+    pub background_rounding: f32,
+    /// Extra room around the text inside its box.
+    pub background_padding: f32,
+    /// 0 (invisible) to 1, for the item as a whole.
+    pub opacity: f32,
+    /// Degrees clockwise, around the item's center.
+    pub rotation: f32,
+    /// Size of the item as a whole; lines break where they do at 1.
+    pub scale: f32,
+    /// How the spoken word stands out.
+    pub highlight: Highlight,
+    pub highlight_color: u32,
+    pub animation: TextAnimation,
+}
+
+impl CaptionStyle {
+    /// This look in place of `current`'s, keeping what isn't look: size,
+    /// placement and animation.
+    fn replacing(self, current: &Self) -> Self {
+        Self {
+            font_size: current.font_size,
+            position: current.position,
+            wrap_width: current.wrap_width,
+            opacity: current.opacity,
+            rotation: current.rotation,
+            scale: current.scale,
+            animation: current.animation,
+            ..self
+        }
+    }
 }
 
 impl Default for CaptionStyle {
@@ -58,32 +122,155 @@ impl Default for CaptionStyle {
             italic: false,
             background: true,
             position: CaptionPosition::Bottom,
+            font_family: FontFamily::DEFAULT,
+            uppercase: false,
+            letter_spacing: 0.0,
+            line_spacing: 1.0,
+            align: TextAlign::Center,
+            wrap_width: 1.0,
+            stroke_width: 0.0,
+            stroke_color: 0x000000,
+            shadow: false,
+            shadow_color: 0x000000,
+            shadow_distance: 0.08,
+            shadow_angle: 45.0,
+            shadow_blur: 0.1,
+            shadow_opacity: 0.7,
+            background_color: 0x000000,
+            background_opacity: 0.7,
+            background_rounding: 0.0,
+            background_padding: 0.0,
+            opacity: 1.0,
+            rotation: 0.0,
+            scale: 1.0,
+            highlight: Highlight::None,
+            highlight_color: 0xFFD60A,
+            animation: TextAnimation::default(),
         }
     }
 }
 
-/// One style edit, applied to every selected caption.
+/// One style edit, applied to every selected caption. The shape edits only
+/// touch selected shapes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StyleChange {
     FontSizeBy(f32),
+    FontSize(f32),
     Color(u32),
     Bold(bool),
     Italic(bool),
     Background(bool),
     Position(CaptionPosition),
+    FontFamily(FontFamily),
+    Uppercase(bool),
+    LetterSpacing(f32),
+    LineSpacing(f32),
+    Align(TextAlign),
+    WrapWidth(f32),
+    StrokeWidth(f32),
+    StrokeColor(u32),
+    Shadow(bool),
+    ShadowColor(u32),
+    ShadowDistance(f32),
+    ShadowAngle(f32),
+    ShadowBlur(f32),
+    ShadowOpacity(f32),
+    BackgroundColor(u32),
+    BackgroundOpacity(f32),
+    BackgroundRounding(f32),
+    BackgroundPadding(f32),
+    Opacity(f32),
+    Rotation(f32),
+    Scale(f32),
+    Highlight(Highlight),
+    HighlightColor(u32),
+    Enter(TextMotion),
+    EnterLength(f32),
+    Exit(TextMotion),
+    ExitLength(f32),
+    Repeat(TextLoop),
+    RepeatLength(f32),
+    /// A complete look; size, placement and animation stay.
+    Preset(TextPreset),
+    Template(CaptionTemplate),
+    ShapeKind(ShapeKind),
+    /// Width and height, in frame heights.
+    ShapeSize(f32, f32),
+    ShapeFill(Option<u32>),
+    ShapeStrokeColor(u32),
+    ShapeStrokeWidth(f32),
+}
+
+/// An angle in -180..180, so a full turn is no turn.
+fn half_turns(degrees: f32) -> f32 {
+    let degrees = if degrees.is_finite() { degrees } else { 0.0 };
+    (degrees + 180.0).rem_euclid(360.0) - 180.0
 }
 
 impl StyleChange {
-    fn apply(self, style: &mut CaptionStyle) {
+    fn apply(self, item: &mut Caption) {
+        let style = &mut item.style;
         match self {
             Self::FontSizeBy(delta) => {
                 style.font_size = (style.font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
             }
+            Self::FontSize(size) => style.font_size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
             Self::Color(color) => style.color = color,
             Self::Bold(bold) => style.bold = bold,
             Self::Italic(italic) => style.italic = italic,
             Self::Background(background) => style.background = background,
             Self::Position(position) => style.position = position,
+            Self::FontFamily(value) => style.font_family = value,
+            Self::Uppercase(value) => style.uppercase = value,
+            Self::LetterSpacing(value) => style.letter_spacing = value.clamp(-0.2, 2.0),
+            Self::LineSpacing(value) => style.line_spacing = value.clamp(0.5, 3.0),
+            Self::Align(value) => style.align = value,
+            Self::WrapWidth(value) => style.wrap_width = value.clamp(MIN_WRAP_WIDTH, 1.0),
+            Self::StrokeWidth(value) => style.stroke_width = value.clamp(0.0, 0.3),
+            Self::StrokeColor(value) => style.stroke_color = value,
+            Self::Shadow(value) => style.shadow = value,
+            Self::ShadowColor(value) => style.shadow_color = value,
+            Self::ShadowDistance(value) => style.shadow_distance = value.clamp(0.0, 1.0),
+            Self::ShadowAngle(value) => style.shadow_angle = half_turns(value),
+            Self::ShadowBlur(value) => style.shadow_blur = value.clamp(0.0, 1.0),
+            Self::ShadowOpacity(value) => style.shadow_opacity = value.clamp(0.0, 1.0),
+            Self::BackgroundColor(value) => style.background_color = value,
+            Self::BackgroundOpacity(value) => style.background_opacity = value.clamp(0.0, 1.0),
+            Self::BackgroundRounding(value) => style.background_rounding = value.clamp(0.0, 1.0),
+            Self::BackgroundPadding(value) => style.background_padding = value.clamp(0.0, 2.0),
+            Self::Opacity(value) => style.opacity = value.clamp(0.0, 1.0),
+            Self::Rotation(value) => style.rotation = half_turns(value),
+            Self::Scale(value) => style.scale = value.clamp(MIN_TEXT_SCALE, MAX_TEXT_SCALE),
+            Self::Highlight(value) => style.highlight = value,
+            Self::HighlightColor(value) => style.highlight_color = value,
+            Self::Enter(value) => style.animation.enter = value,
+            Self::EnterLength(value) => style.animation.enter_length = value.clamp(MIN_MOTION, MAX_MOTION),
+            Self::Exit(value) => style.animation.exit = value,
+            Self::ExitLength(value) => style.animation.exit_length = value.clamp(MIN_MOTION, MAX_MOTION),
+            Self::Repeat(value) => style.animation.repeat = value,
+            Self::RepeatLength(value) => style.animation.repeat_length = value.clamp(MIN_MOTION, MAX_MOTION),
+            Self::Preset(preset) => *style = preset.style().replacing(style),
+            Self::Template(template) => *style = template.style().replacing(style),
+            Self::ShapeKind(_)
+            | Self::ShapeSize(..)
+            | Self::ShapeFill(_)
+            | Self::ShapeStrokeColor(_)
+            | Self::ShapeStrokeWidth(_) => {
+                if let Some(shape) = &mut item.shape {
+                    self.apply_to_shape(shape);
+                }
+            }
+        }
+    }
+
+    fn apply_to_shape(self, shape: &mut Shape) {
+        match self {
+            Self::ShapeKind(kind) => shape.kind = kind,
+            Self::ShapeSize(width, height) => *shape = shape.sized(width, height),
+            Self::ShapeFill(fill) => shape.fill = fill,
+            Self::ShapeStrokeColor(color) => shape.stroke_color = color,
+            Self::ShapeStrokeWidth(width) => shape.stroke_width = width.clamp(0.0, MAX_SHAPE_STROKE),
+            _ => {}
         }
     }
 }
@@ -96,9 +283,10 @@ pub enum Shared<T> {
 }
 
 impl<T: PartialEq + Copy> Shared<T> {
-    fn of(mut values: impl Iterator<Item = T>) -> Option<Self> {
-        let first = values.next()?;
-        Some(if values.all(|value| value == first) {
+    /// The value `get` reads from each item; `None` without items.
+    fn of<I>(items: &[I], get: impl Fn(&I) -> T) -> Option<Self> {
+        let first = get(items.first()?);
+        Some(if items.iter().all(|item| get(item) == first) {
             Self::Same(first)
         } else {
             Self::Mixed
@@ -119,6 +307,54 @@ pub struct SelectionStyle {
     pub italic: Shared<bool>,
     pub background: Shared<bool>,
     pub position: Shared<CaptionPosition>,
+    pub font_family: Shared<FontFamily>,
+    pub uppercase: Shared<bool>,
+    pub letter_spacing: Shared<f32>,
+    pub line_spacing: Shared<f32>,
+    pub align: Shared<TextAlign>,
+    pub wrap_width: Shared<f32>,
+    pub stroke_width: Shared<f32>,
+    pub stroke_color: Shared<u32>,
+    pub shadow: Shared<bool>,
+    pub shadow_color: Shared<u32>,
+    pub shadow_distance: Shared<f32>,
+    pub shadow_angle: Shared<f32>,
+    pub shadow_blur: Shared<f32>,
+    pub shadow_opacity: Shared<f32>,
+    pub background_color: Shared<u32>,
+    pub background_opacity: Shared<f32>,
+    pub background_rounding: Shared<f32>,
+    pub background_padding: Shared<f32>,
+    pub opacity: Shared<f32>,
+    pub rotation: Shared<f32>,
+    pub scale: Shared<f32>,
+    pub highlight: Shared<Highlight>,
+    pub highlight_color: Shared<u32>,
+    pub enter: Shared<TextMotion>,
+    pub enter_length: Shared<f32>,
+    pub exit: Shared<TextMotion>,
+    pub exit_length: Shared<f32>,
+    pub repeat: Shared<TextLoop>,
+    pub repeat_length: Shared<f32>,
+}
+
+/// The selected shapes, field by field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionShape {
+    pub kind: Shared<ShapeKind>,
+    pub width: Shared<f32>,
+    pub height: Shared<f32>,
+    pub fill: Shared<Option<u32>>,
+    pub stroke_color: Shared<u32>,
+    pub stroke_width: Shared<f32>,
+}
+
+/// When one word is said, in seconds from the start of its caption. Trimming
+/// the start can leave words before zero; they come back when it is undone.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WordTiming {
+    pub start: f64,
+    pub end: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +369,110 @@ pub struct Caption {
     /// Captions leave it empty and sit in their top/middle/bottom slot.
     #[serde(default)]
     pub anchor: Option<(f32, f32)>,
+    /// One per word of the text, when known; empty spreads them by length.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<WordTiming>,
+    /// A shape instead of plain text; any text is written inside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Shape>,
+    /// Seconds its loop had been running where it starts: a split's second
+    /// part goes on from the first.
+    #[serde(default)]
+    pub phase: f64,
+}
+
+/// What a new caption says and, when known, when each word is said.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CueText {
+    pub text: String,
+    /// One per word, from the start of the caption, or empty.
+    pub words: Vec<WordTiming>,
+}
+
+impl From<String> for CueText {
+    fn from(text: String) -> Self {
+        Self { text, words: Vec::new() }
+    }
+}
+
+impl std::ops::Deref for CueText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Caption {
+    /// What to call the item in a list or on the timeline.
+    pub fn title(&self) -> &str {
+        match self.shape {
+            Some(shape) if self.text.trim().is_empty() => shape.kind.label(),
+            _ => &self.text,
+        }
+    }
+
+    /// When each word is said: as known, or spread over the caption with
+    /// longer words taking longer.
+    pub fn word_times(&self) -> Vec<WordTiming> {
+        let count = self.text.split_whitespace().count();
+        if self.words.len() == count {
+            return self.words.clone();
+        }
+        let weight = |word: &str| word.chars().count() as f64 + 1.0;
+        let total: f64 = self.text.split_whitespace().map(weight).sum();
+        let mut said = 0.0;
+        self.text
+            .split_whitespace()
+            .map(|word| {
+                let start = said;
+                said += weight(word) / total * (self.end - self.start);
+                WordTiming { start, end: said }
+            })
+            .collect()
+    }
+
+    /// Timings only mean something with one per word.
+    fn drop_stale_words(&mut self) {
+        if self.words.len() != self.text.split_whitespace().count() {
+            self.words.clear();
+        }
+    }
+
+    /// The word being said `t` seconds in; between two words, the last one.
+    pub(crate) fn word_at(&self, t: f64) -> Option<(usize, WordTiming)> {
+        self.word_times().into_iter().enumerate().take_while(|(_, word)| word.start <= t).last()
+    }
+}
+
+/// Swaps every `find` in `text` for `with`; returns how many there were.
+fn replace_in(text: &str, find: &str, with: &str, match_case: bool) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(length) = found_at(rest, find, match_case) {
+            out.push_str(with);
+            count += 1;
+            rest = &rest[length..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    (out, count)
+}
+
+/// Bytes `find` takes up at the start of `text`, if it is there.
+fn found_at(text: &str, find: &str, match_case: bool) -> Option<usize> {
+    let mut chars = text.chars();
+    for wanted in find.chars() {
+        let c = chars.next()?;
+        if c != wanted && (match_case || !c.to_lowercase().eq(wanted.to_lowercase())) {
+            return None;
+        }
+    }
+    (!find.is_empty()).then(|| text.len() - chars.as_str().len())
 }
 
 /// Shortest item a trim may leave, in seconds.
@@ -223,6 +563,9 @@ impl CaptionTrack {
             text,
             style,
             anchor: None,
+            words: Vec::new(),
+            shape: None,
+            phase: 0.0,
         });
         self.sort();
         id
@@ -268,18 +611,174 @@ impl CaptionTrack {
         self.selected.clear();
         for item in items {
             let from = item.start - first + start;
-            let id = self.push(from, from + item.end - item.start, item.text.clone(), item.style);
-            if let Some(added) = self.captions.iter_mut().find(|added| added.id == id) {
-                added.anchor = item.anchor;
-            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.captions.push(Caption { id, start: from, end: from + item.end - item.start, ..item.clone() });
             self.selected.insert(id);
         }
+        self.sort();
     }
 
     pub fn set_text(&mut self, id: CaptionId, text: String) {
         if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
             item.text = text;
+            item.drop_stale_words();
         }
+    }
+
+    /// Says when each word is spoken, from the start of the caption; ignored
+    /// unless there is one per word.
+    pub fn set_words(&mut self, id: CaptionId, words: Vec<WordTiming>) {
+        if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
+            item.words = words;
+            item.drop_stale_words();
+        }
+    }
+
+    /// Adds a shape and selects it alone.
+    pub fn add_shape(&mut self, start: f64, duration: f64, shape: Shape, anchor: (f32, f32)) -> CaptionId {
+        let style = CaptionStyle { background: false, ..CaptionStyle::default() };
+        let id = self.add_text(start, duration, String::new(), style, anchor);
+        if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
+            item.shape = Some(shape);
+        }
+        id
+    }
+
+    /// Cuts an item in two at `time` and returns the second part. A caption
+    /// shares its words out by when they are said; a text or shape shows the
+    /// same on both sides.
+    pub fn split(&mut self, id: CaptionId, time: f64) -> Option<CaptionId> {
+        let index = self.index_of(id)?;
+        let item = &mut self.captions[index];
+        if time - item.start < MIN_ITEM || item.end - time < MIN_ITEM {
+            return None;
+        }
+        let at = time - item.start;
+        let times = item.word_times();
+        if item.anchor.is_some() && item.style.highlight != Highlight::None {
+            // Shown on both sides, the words go on where they were instead
+            // of being spread over each part anew.
+            item.words = times.clone();
+        }
+        let phase = item.phase + at;
+        let mut second = Caption { id: self.next_id, start: time, phase, ..item.clone() };
+        item.end = time;
+        if item.anchor.is_none() && times.len() > 1 {
+            let said = times.iter().filter(|word| (word.start + word.end) / 2.0 <= at).count();
+            let cut = said.clamp(1, times.len() - 1);
+            let word = item.text.split_whitespace().nth(cut).expect("cut is a word");
+            let offset = word.as_ptr() as usize - item.text.as_ptr() as usize;
+            second.text = item.text[offset..].to_string();
+            item.text.truncate(offset);
+            item.text.truncate(item.text.trim_end().len());
+            if !item.words.is_empty() {
+                second.words = item.words.split_off(cut);
+            }
+        }
+        for word in &mut second.words {
+            word.start -= at;
+            word.end -= at;
+        }
+        // The cut itself shouldn't animate.
+        item.style.animation.exit = TextMotion::None;
+        second.style.animation.enter = TextMotion::None;
+        self.next_id += 1;
+        let new = second.id;
+        self.captions.push(second);
+        self.sort();
+        Some(new)
+    }
+
+    /// Splits every selected item under `time`, leaving the second parts
+    /// selected. Returns how many were split.
+    pub fn split_selected(&mut self, time: f64) -> usize {
+        let ids: Vec<CaptionId> = self.selected.iter().copied().collect();
+        let mut count = 0;
+        for id in ids {
+            if let Some(new) = self.split(id, time) {
+                self.selected.remove(&id);
+                self.selected.insert(new);
+                self.anchor = Some(new);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Joins an item with the one after it. False when there is none, or
+    /// when they aren't the same kind of thing.
+    pub fn merge_next(&mut self, id: CaptionId) -> bool {
+        let Some(index) = self.index_of(id) else { return false };
+        let Some(second) = self.captions.get(index + 1).cloned() else { return false };
+        let first = &mut self.captions[index];
+        if first.shape != second.shape || first.anchor.is_some() != second.anchor.is_some() {
+            return false;
+        }
+        // The two halves of a split text say the same.
+        if first.anchor.is_none() || first.text != second.text {
+            if !first.words.is_empty() || !second.words.is_empty() {
+                let shift = second.start - first.start;
+                let later = second.word_times().into_iter();
+                first.words = first.word_times();
+                first.words.extend(
+                    later.map(|word| WordTiming { start: word.start + shift, end: word.end + shift }),
+                );
+            }
+            first.text = [first.text.trim_end(), second.text.trim_start()].join(" ").trim().to_string();
+        }
+        first.end = first.end.max(second.end);
+        let (animation, last) = (&mut first.style.animation, second.style.animation);
+        (animation.exit, animation.exit_length) = (last.exit, last.exit_length);
+        self.captions.remove(index + 1);
+        if self.selected.remove(&second.id) {
+            self.selected.insert(id);
+        }
+        if self.anchor == Some(second.id) {
+            self.anchor = Some(id);
+        }
+        true
+    }
+
+    /// Joins the selected items into one. They must be neighbours, and all
+    /// captions, all texts or the same shape; otherwise nothing changes.
+    pub fn merge_selected(&mut self) -> bool {
+        let chosen: Vec<usize> =
+            (0..self.captions.len()).filter(|&index| self.selected.contains(&self.captions[index].id)).collect();
+        let alike = |pair: &[usize]| {
+            let (a, b) = (&self.captions[pair[0]], &self.captions[pair[1]]);
+            pair[1] == pair[0] + 1 && a.shape == b.shape && a.anchor.is_some() == b.anchor.is_some()
+        };
+        if chosen.len() < 2 || !chosen.windows(2).all(alike) {
+            return false;
+        }
+        let first = self.captions[chosen[0]].id;
+        (1..chosen.len()).all(|_| self.merge_next(first))
+    }
+
+    /// Items whose text has `find` in it.
+    pub fn find_text(&self, find: &str, match_case: bool) -> Vec<CaptionId> {
+        self.captions
+            .iter()
+            .filter(|item| {
+                item.text.char_indices().any(|(at, _)| found_at(&item.text[at..], find, match_case).is_some())
+            })
+            .map(|item| item.id)
+            .collect()
+    }
+
+    /// Replaces `find` everywhere on the track; returns how many times.
+    pub fn replace_text(&mut self, find: &str, with: &str, match_case: bool) -> usize {
+        let mut total = 0;
+        for item in &mut self.captions {
+            let (text, count) = replace_in(&item.text, find, with, match_case);
+            if count > 0 {
+                item.text = text;
+                item.drop_stale_words();
+                total += count;
+            }
+        }
+        total
     }
 
     pub fn set_anchor(&mut self, id: CaptionId, anchor: (f32, f32)) {
@@ -312,7 +811,16 @@ impl CaptionTrack {
     pub fn trim(&mut self, id: CaptionId, edge: Edge, delta: f64) {
         if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
             match edge {
-                Edge::Start => item.start = (item.start + delta).clamp(0.0, item.end - MIN_ITEM),
+                Edge::Start => {
+                    // An imported cue may be shorter than the minimum, at zero.
+                    let start = (item.start + delta).min(item.end - MIN_ITEM).max(0.0);
+                    // The words stay where they are said.
+                    for word in &mut item.words {
+                        word.start -= start - item.start;
+                        word.end -= start - item.start;
+                    }
+                    item.start = start;
+                }
                 Edge::End => item.end = (item.end + delta).max(item.start + MIN_ITEM),
             }
         }
@@ -334,23 +842,27 @@ impl CaptionTrack {
 
     /// Replaces the captions that overlap `start..end` with `cues`, keeping
     /// the rest: transcribing one clip doesn't wipe the others' captions.
-    pub fn replace_range(&mut self, start: f64, end: f64, cues: Vec<(f64, f64, String)>) {
+    pub fn replace_range(&mut self, start: f64, end: f64, cues: Vec<(f64, f64, impl Into<CueText>)>) {
         self.captions
             .retain(|caption| caption.end <= start || caption.start >= end);
         self.selected.clear();
         self.anchor = None;
-        for (cue_start, cue_end, text) in cues {
-            self.push(cue_start, cue_end, text, CaptionStyle::default());
+        self.push_cues(cues);
+    }
+
+    fn push_cues(&mut self, cues: Vec<(f64, f64, impl Into<CueText>)>) {
+        for (start, end, cue) in cues {
+            let CueText { text, words } = cue.into();
+            let id = self.push(start, end, text, CaptionStyle::default());
+            self.set_words(id, words);
         }
     }
 
-    pub fn replace_all(&mut self, cues: Vec<(f64, f64, String)>) {
+    pub fn replace_all(&mut self, cues: Vec<(f64, f64, impl Into<CueText>)>) {
         self.captions.clear();
         self.selected.clear();
         self.anchor = None;
-        for (start, end, text) in cues {
-            self.push(start, end, text, CaptionStyle::default());
-        }
+        self.push_cues(cues);
     }
 
     pub fn is_selected(&self, id: CaptionId) -> bool {
@@ -424,23 +936,71 @@ impl CaptionTrack {
 
     /// Applies one style change to every selected caption.
     pub fn apply_style(&mut self, change: StyleChange) {
+        // A typed "nan" differs even from itself. Saved, it would leave a
+        // project that can't be opened.
+        #[allow(clippy::eq_op)]
+        if change != change {
+            return;
+        }
         for caption in &mut self.captions {
             if self.selected.contains(&caption.id) {
-                change.apply(&mut caption.style);
+                change.apply(caption);
             }
         }
     }
 
     /// The selection's style, or `None` when nothing is selected.
     pub fn selection_style(&self) -> Option<SelectionStyle> {
-        let styles = || self.selected_captions().map(|caption| caption.style);
+        let styles: Vec<CaptionStyle> = self.selected_captions().map(|caption| caption.style).collect();
         Some(SelectionStyle {
-            font_size: Shared::of(styles().map(|style| style.font_size))?,
-            color: Shared::of(styles().map(|style| style.color))?,
-            bold: Shared::of(styles().map(|style| style.bold))?,
-            italic: Shared::of(styles().map(|style| style.italic))?,
-            background: Shared::of(styles().map(|style| style.background))?,
-            position: Shared::of(styles().map(|style| style.position))?,
+            font_size: Shared::of(&styles, |style| style.font_size)?,
+            color: Shared::of(&styles, |style| style.color)?,
+            bold: Shared::of(&styles, |style| style.bold)?,
+            italic: Shared::of(&styles, |style| style.italic)?,
+            background: Shared::of(&styles, |style| style.background)?,
+            position: Shared::of(&styles, |style| style.position)?,
+            font_family: Shared::of(&styles, |style| style.font_family)?,
+            uppercase: Shared::of(&styles, |style| style.uppercase)?,
+            letter_spacing: Shared::of(&styles, |style| style.letter_spacing)?,
+            line_spacing: Shared::of(&styles, |style| style.line_spacing)?,
+            align: Shared::of(&styles, |style| style.align)?,
+            wrap_width: Shared::of(&styles, |style| style.wrap_width)?,
+            stroke_width: Shared::of(&styles, |style| style.stroke_width)?,
+            stroke_color: Shared::of(&styles, |style| style.stroke_color)?,
+            shadow: Shared::of(&styles, |style| style.shadow)?,
+            shadow_color: Shared::of(&styles, |style| style.shadow_color)?,
+            shadow_distance: Shared::of(&styles, |style| style.shadow_distance)?,
+            shadow_angle: Shared::of(&styles, |style| style.shadow_angle)?,
+            shadow_blur: Shared::of(&styles, |style| style.shadow_blur)?,
+            shadow_opacity: Shared::of(&styles, |style| style.shadow_opacity)?,
+            background_color: Shared::of(&styles, |style| style.background_color)?,
+            background_opacity: Shared::of(&styles, |style| style.background_opacity)?,
+            background_rounding: Shared::of(&styles, |style| style.background_rounding)?,
+            background_padding: Shared::of(&styles, |style| style.background_padding)?,
+            opacity: Shared::of(&styles, |style| style.opacity)?,
+            rotation: Shared::of(&styles, |style| style.rotation)?,
+            scale: Shared::of(&styles, |style| style.scale)?,
+            highlight: Shared::of(&styles, |style| style.highlight)?,
+            highlight_color: Shared::of(&styles, |style| style.highlight_color)?,
+            enter: Shared::of(&styles, |style| style.animation.enter)?,
+            enter_length: Shared::of(&styles, |style| style.animation.enter_length)?,
+            exit: Shared::of(&styles, |style| style.animation.exit)?,
+            exit_length: Shared::of(&styles, |style| style.animation.exit_length)?,
+            repeat: Shared::of(&styles, |style| style.animation.repeat)?,
+            repeat_length: Shared::of(&styles, |style| style.animation.repeat_length)?,
+        })
+    }
+
+    /// The selected shapes' settings, or `None` when no shape is selected.
+    pub fn selection_shape(&self) -> Option<SelectionShape> {
+        let shapes: Vec<Shape> = self.selected_captions().filter_map(|caption| caption.shape).collect();
+        Some(SelectionShape {
+            kind: Shared::of(&shapes, |shape| shape.kind)?,
+            width: Shared::of(&shapes, |shape| shape.width)?,
+            height: Shared::of(&shapes, |shape| shape.height)?,
+            fill: Shared::of(&shapes, |shape| shape.fill)?,
+            stroke_color: Shared::of(&shapes, |shape| shape.stroke_color)?,
+            stroke_width: Shared::of(&shapes, |shape| shape.stroke_width)?,
         })
     }
 
@@ -455,6 +1015,8 @@ impl CaptionTrack {
         srt::write(
             self.captions
                 .iter()
+                // An empty cue would end the block early for some players.
+                .filter(|caption| !caption.text.trim().is_empty())
                 .map(|caption| (caption.start, caption.end, caption.text.as_str())),
         )
     }
@@ -652,7 +1214,7 @@ mod tests {
     #[test]
     fn replacing_a_range_keeps_the_rest() {
         let mut track = CaptionTrack::demo(); // 0, 2.5, 5, 7.5, ...
-        track.replace_range(2.4, 5.1, vec![(3.0, 4.0, "new".into())]);
+        track.replace_range(2.4, 5.1, vec![(3.0, 4.0, "new".to_string())]);
         let texts: Vec<_> = track.captions().iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts[0], "Welcome to OpenCut.");
         assert_eq!(texts[1], "new");
@@ -671,5 +1233,160 @@ mod tests {
         let pasted: Vec<_> = track.selected_captions().map(|c| (c.start, c.end, c.anchor, c.style.bold)).collect();
         assert_eq!(pasted, [(10.0, 12.0, Some((0.2, 0.3)), true), (13.0, 14.0, Some((0.5, 0.5)), true)]);
         assert_eq!(track.captions().len(), 4);
+    }
+
+    #[test]
+    fn an_old_project_keeps_its_looks() {
+        let json = r#"{"id":3,"start":1.0,"end":2.0,"text":"hi","style":{"font_size":40.0,"color":255,
+            "bold":true,"italic":false,"background":false,"position":"Top"}}"#;
+        let caption: Caption = serde_json::from_str(json).unwrap();
+        let style = CaptionStyle {
+            font_size: 40.0,
+            color: 255,
+            bold: true,
+            background: false,
+            position: CaptionPosition::Top,
+            ..CaptionStyle::default()
+        };
+        assert_eq!((caption.style, caption.words.len(), caption.shape), (style, 0, None));
+        let again: Caption = serde_json::from_str(&serde_json::to_string(&caption).unwrap()).unwrap();
+        assert_eq!(again, caption);
+    }
+
+    #[test]
+    fn a_preset_changes_the_look_and_not_the_placement() {
+        let mut track = CaptionTrack::demo();
+        let before = track.clone();
+        track.select_all();
+        track.apply_style(StyleChange::Position(CaptionPosition::Top));
+        track.apply_style(StyleChange::Rotation(370.0));
+        track.apply_style(StyleChange::Enter(TextMotion::Pop));
+        track.apply_style(StyleChange::Preset(TextPreset::Neon));
+        let style = track.selection_style().unwrap();
+        assert!(style.shadow.is(true) && style.position.is(CaptionPosition::Top));
+        assert!(style.rotation.is(10.0) && style.font_size.is(32.0) && style.enter.is(TextMotion::Pop));
+        assert!(!track.content_eq(&before));
+    }
+
+    #[test]
+    fn splitting_shares_the_words_and_merging_brings_them_back() {
+        let mut track = CaptionTrack::default();
+        track.replace_all(vec![(10.0, 14.0, "one two\nthree four".to_string())]);
+        let times: Vec<WordTiming> =
+            (0..4).map(|n| WordTiming { start: n as f64, end: n as f64 + 1.0 }).collect();
+        track.set_words(0, times.clone());
+        assert_eq!(track.split(0, 10.05), None);
+        track.select(0, SelectMode::Replace);
+        assert_eq!(track.split_selected(12.0), 1);
+        let [first, second] = track.captions() else { panic!() };
+        assert_eq!((first.text.as_str(), second.text.as_str()), ("one two", "three four"));
+        assert_eq!((first.end, second.start, second.words[0].start), (12.0, 12.0, 0.0));
+        assert!(track.is_selected(second.id));
+
+        track.select_all();
+        assert!(track.merge_selected());
+        let [whole] = track.captions() else { panic!() };
+        assert_eq!((whole.text.as_str(), whole.start, whole.end), ("one two three four", 10.0, 14.0));
+        assert_eq!(whole.words, times);
+        assert!(!track.merge_next(0));
+    }
+
+    #[test]
+    fn a_split_text_says_the_same_twice() {
+        let mut track = CaptionTrack::default();
+        let id = track.add_text(0.0, 4.0, "Big title".into(), CaptionStyle::default(), (0.5, 0.5));
+        track.split(id, 1.0).unwrap();
+        assert!(track.captions().iter().all(|item| item.text == "Big title"));
+        assert!(track.merge_next(id));
+        assert_eq!((track.captions()[0].text.as_str(), track.duration()), ("Big title", 4.0));
+        track.add_shape(5.0, 1.0, Shape::new(ShapeKind::Star), (0.5, 0.5));
+        assert!(!track.merge_next(id), "a shape isn't text");
+        assert_eq!(track.captions()[1].title(), "Star");
+        assert!(!track.to_srt().contains("00:00:05"));
+    }
+
+    #[test]
+    fn a_split_text_goes_on_moving_and_speaking() {
+        let mut track = CaptionTrack::default();
+        let style = CaptionStyle { highlight: Highlight::Word, ..CaptionStyle::default() };
+        let id = track.add_text(0.0, 4.0, "one two three four".into(), style, (0.5, 0.5));
+        let before = track.get(id).unwrap().clone();
+        let second = track.split(id, 1.0).unwrap();
+        let third = track.split(second, 3.0).unwrap();
+        assert_eq!([id, second, third].map(|id| track.get(id).unwrap().phase), [0.0, 1.0, 3.0]);
+        for time in [0.1, 0.9, 1.1, 2.0, 2.9, 3.1, 3.9] {
+            let item = track.active_at(time).next().unwrap();
+            let word = |item: &Caption| item.word_at(time - item.start).map(|(word, _)| word);
+            assert_eq!(word(item), word(&before), "at {time}");
+        }
+    }
+
+    #[test]
+    fn cues_bring_their_word_timings() {
+        let mut track = CaptionTrack::default();
+        let words = vec![WordTiming { start: 0.0, end: 0.2 }, WordTiming { start: 1.0, end: 1.5 }];
+        let cue = |text: &str| CueText { text: text.to_string(), words: words.clone() };
+        track.replace_all(vec![(2.0, 4.0, cue("hello there")), (4.0, 5.0, cue("miscounted"))]);
+        assert_eq!(track.captions()[0].words, words);
+        assert!(track.captions()[1].words.is_empty());
+        track.replace_range(4.0, 6.0, vec![(4.5, 6.0, cue("once more"))]);
+        assert_eq!((track.captions().len(), &track.captions()[1].words), (2, &words));
+    }
+
+    #[test]
+    fn find_and_replace_on_the_whole_track() {
+        let mut track = CaptionTrack::default();
+        track.replace_all(vec![(0.0, 1.0, "Olá ÁGUA água".to_string()), (1.0, 2.0, "nada".to_string())]);
+        assert_eq!(track.find_text("água", false), [0]);
+        assert_eq!(track.clone().replace_text("água", "x", true), 1);
+        assert_eq!(track.replace_text("água", "mar", false), 2);
+        assert_eq!(track.captions()[0].text, "Olá mar mar");
+        assert_eq!(track.replace_text("", "x", false), 0);
+    }
+
+    #[test]
+    fn unknown_word_times_spread_by_length() {
+        let mut track = CaptionTrack::default();
+        track.replace_all(vec![(5.0, 6.0, "a longer".to_string())]);
+        let caption = &track.captions()[0];
+        let times = caption.word_times();
+        assert!(times[0].end < 0.3 && (times[1].end - 1.0).abs() < 1e-9);
+        assert_eq!(caption.word_at(0.1).unwrap().0, 0);
+        assert_eq!(caption.word_at(0.9).unwrap().0, 1);
+    }
+
+    #[test]
+    fn shape_edits_leave_text_alone() {
+        let mut track = CaptionTrack::default();
+        track.add_text(0.0, 1.0, "a".into(), CaptionStyle::default(), (0.5, 0.5));
+        assert_eq!(track.selection_shape(), None);
+        track.add_shape(0.0, 1.0, Shape::new(ShapeKind::Arrow), (0.5, 0.5));
+        track.select_all();
+        track.apply_style(StyleChange::ShapeSize(1.0, 0.0));
+        track.apply_style(StyleChange::ShapeFill(None));
+        let shape = track.selection_shape().unwrap();
+        assert!(shape.width.is(1.0) && shape.fill.is(None) && shape.kind.is(ShapeKind::Arrow));
+        assert!(track.captions().iter().any(|item| item.shape.is_none()));
+    }
+
+    #[test]
+    fn odd_numbers_never_reach_the_project() {
+        let mut track = CaptionTrack::demo();
+        let before = track.clone();
+        track.select_all();
+        track.apply_style(StyleChange::Scale(f32::NAN));
+        track.apply_style(StyleChange::ShapeSize(1.0, f32::NAN));
+        track.apply_style(StyleChange::Rotation(f32::INFINITY));
+        assert!(track.content_eq(&before));
+    }
+
+    #[test]
+    fn trimming_a_cue_with_no_length() {
+        let mut track = CaptionTrack::default();
+        track.replace_all(vec![(0.0, 0.0, "flash".to_string())]);
+        track.trim(0, Edge::Start, 1.0);
+        assert_eq!(track.get(0).unwrap().start, 0.0);
+        track.trim(0, Edge::End, 1.0);
+        assert_eq!(track.get(0).unwrap().end, 1.0);
     }
 }
