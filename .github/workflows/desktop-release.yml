@@ -306,14 +306,21 @@ jobs:
 
   release:
     name: Publish release
-    needs: [macos, windows, linux, android]
+    # GitHub can take hours to find a Mac: its files join the release later,
+    # in the job below.
+    needs: [windows, linux, android]
     # The Android app is a preview: it doesn't hold back the desktop ones.
     if: >-
-      !cancelled() && needs.macos.result == 'success' && needs.windows.result == 'success'
-      && needs.linux.result == 'success'
+      !cancelled() && needs.windows.result == 'success' && needs.linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Say that the Mac files come later
+        run: |
+          { echo "> **macOS**: the files for Mac are built separately and join this release when they are ready."
+            echo
+            cat apps/desktop/RELEASE_NOTES.md; } > notes.md
 
       - uses: actions/download-artifact@v4
         with:
@@ -331,7 +338,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           prerelease: true
           files: dist/*
-          body_path: apps/desktop/RELEASE_NOTES.md
+          body_path: notes.md
 
       - name: Retry publishing with the gh CLI
         if: steps.publish.outcome == 'failure'
@@ -349,9 +356,32 @@ jobs:
                 ref="--target=$GITHUB_SHA"
               fi
               gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" "$ref" --prerelease \
-                --title "OpenCut Desktop $TAG" --notes-file apps/desktop/RELEASE_NOTES.md && exit 0
+                --title "OpenCut Desktop $TAG" --notes-file notes.md && exit 0
             fi
             echo "attempt $attempt failed; retrying in $((attempt * 30)) s"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+  release-macos:
+    name: Add the Mac files
+    needs: [macos, release]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: mac
+
+      - name: Upload them and drop the notice
+        run: |
+          for attempt in 1 2 3 4 5; do
+            gh release upload "$TAG" mac/* --repo "$GITHUB_REPOSITORY" --clobber \
+              && gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file apps/desktop/RELEASE_NOTES.md && exit 0
             sleep $((attempt * 30))
           done
           exit 1
