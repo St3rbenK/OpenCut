@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::captions::Edge;
+use crate::look::Look;
 
 pub type MediaId = u64;
 pub type ClipId = u64;
@@ -42,6 +43,12 @@ pub struct Clip {
     pub fade_in: f64,
     #[serde(default)]
     pub fade_out: f64,
+    /// Turning, zoom, opacity, color and background removal.
+    #[serde(default)]
+    pub look: Look,
+    /// A freeze frame: the picture at `source_start`, held, without sound.
+    #[serde(default)]
+    pub frozen: bool,
 }
 
 fn full_volume() -> f32 {
@@ -157,6 +164,9 @@ pub struct LaneClip {
     pub fade_in: f64,
     #[serde(default)]
     pub fade_out: f64,
+    /// Turning, opacity, color and background removal.
+    #[serde(default)]
+    pub look: Look,
 }
 
 impl LaneClip {
@@ -180,6 +190,13 @@ pub struct Lane {
     #[serde(default)]
     pub duck: bool,
     pub clips: Vec<LaneClip>,
+}
+
+/// A clip on the clipboard.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CopiedClip {
+    Main(Clip),
+    Lane(LaneKind, LaneClip),
 }
 
 /// A picture to lay over the main track.
@@ -226,6 +243,9 @@ impl PlacedClip<'_> {
 
     /// The media time shown at timeline `time`.
     pub fn source_time(&self, time: f64) -> f64 {
+        if self.clip.frozen {
+            return self.clip.source_start;
+        }
         self.clip.source_start + (time - self.start).clamp(0.0, self.clip.duration) * self.clip.speed
     }
 }
@@ -241,22 +261,43 @@ pub enum TransitionKind {
     FadeBlack,
     WipeLeft,
     SlideLeft,
+    FadeWhite,
+    WipeRight,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    Zoom,
+    Circle,
 }
 
 impl TransitionKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 11] = [
         Self::Dissolve,
         Self::FadeBlack,
+        Self::FadeWhite,
         Self::WipeLeft,
+        Self::WipeRight,
         Self::SlideLeft,
+        Self::SlideRight,
+        Self::SlideUp,
+        Self::SlideDown,
+        Self::Zoom,
+        Self::Circle,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Dissolve => "Dissolve",
             Self::FadeBlack => "Fade to black",
-            Self::WipeLeft => "Wipe",
-            Self::SlideLeft => "Slide",
+            Self::FadeWhite => "Flash white",
+            Self::WipeLeft => "Wipe →",
+            Self::WipeRight => "Wipe ←",
+            Self::SlideLeft => "Slide ←",
+            Self::SlideRight => "Slide →",
+            Self::SlideUp => "Slide ↑",
+            Self::SlideDown => "Slide ↓",
+            Self::Zoom => "Zoom",
+            Self::Circle => "Circle",
         }
     }
 }
@@ -281,6 +322,7 @@ pub struct FrameSource {
     pub time: f64,
     /// Cover the frame (cropping) instead of fitting inside it.
     pub fill: bool,
+    pub look: Look,
 }
 
 /// What to show at one moment of the timeline.
@@ -389,6 +431,8 @@ impl VideoTrack {
             speed: 1.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            look: Look::default(),
+            frozen: false,
         });
         Some(id)
     }
@@ -442,15 +486,16 @@ impl VideoTrack {
         let left = &mut self.clips[index];
         let right = Clip {
             id,
-            media: left.media,
-            source_start: left.source_start + offset * left.speed,
+            source_start: if left.frozen {
+                left.source_start
+            } else {
+                left.source_start + offset * left.speed
+            },
             duration: left.duration - offset,
-            volume: left.volume,
-            fit: left.fit,
-            speed: left.speed,
             // The fade-in stays at the start, the fade-out at the end.
             fade_in: 0.0,
             fade_out: left.fade_out.min((left.duration - offset) / 2.0),
+            ..left.clone()
         };
         left.duration = offset;
         left.fade_out = 0.0;
@@ -517,16 +562,209 @@ impl VideoTrack {
         index
     }
 
+    fn is_still(&self, media: MediaId) -> bool {
+        self.asset(media).is_some_and(|asset| asset.info.still)
+    }
+
+    /// How long clips of a media item can get: photos have no end.
+    fn source_length(&self, media: MediaId) -> f64 {
+        self.asset(media)
+            .filter(|asset| !asset.info.still)
+            .map_or(f64::INFINITY, |asset| asset.info.duration)
+    }
+
+    /// Whether a clip holds one picture (a photo or a freeze frame), so
+    /// speed means nothing to it.
+    pub fn is_held(&self, id: ClipId) -> bool {
+        if let Some((_, clip)) = self.lane_clip(id) {
+            return self.is_still(clip.media);
+        }
+        self.clips
+            .iter()
+            .find(|clip| clip.id == id)
+            .is_some_and(|clip| clip.frozen || self.is_still(clip.media))
+    }
+
+    pub fn look(&self, id: ClipId) -> Option<Look> {
+        self.lane_clip(id)
+            .map(|(_, clip)| clip.look)
+            .or_else(|| self.clips.iter().find(|clip| clip.id == id).map(|clip| clip.look))
+    }
+
+    pub fn set_look(&mut self, id: ClipId, look: Look) {
+        let look = look.clamped();
+        if let Some((lane, index)) = self.lane_position(id) {
+            self.lanes[lane].clips[index].look = look;
+        } else if let Some(clip) = self.clips.iter_mut().find(|clip| clip.id == id) {
+            clip.look = look;
+        }
+    }
+
+    /// Gives every clip with a picture the colors of `id`.
+    pub fn colors_to_all(&mut self, id: ClipId) {
+        let Some(color) = self.look(id).map(|look| look.color) else {
+            return;
+        };
+        for clip in &mut self.clips {
+            clip.look.color = color;
+        }
+        for lane in &mut self.lanes {
+            for clip in &mut lane.clips {
+                clip.look.color = color;
+            }
+        }
+    }
+
+    /// Holds the main track's picture at `time` for `duration` seconds,
+    /// splitting the clip there. Returns the new clip.
+    pub fn freeze_at(&mut self, time: f64, duration: f64) -> Option<ClipId> {
+        let placed = self.clip_at(time)?;
+        self.asset(placed.clip.media)?.info.video?;
+        let source = placed.source_time(time);
+        let (clip, start) = (placed.clip.clone(), placed.start);
+        let before = self.clip_index(clip.id)?;
+        // Near an edge there is nothing to split: it goes beside the clip.
+        let index = if self.split_at(time).is_some() || time - start > clip.duration / 2.0 {
+            before + 1
+        } else {
+            before
+        };
+        // Beside the clip's end, a transition there moves to the new clip.
+        let id = self.next_id();
+        if index == before + 1 {
+            if let Some(transition) = self.transitions.remove(&clip.id) {
+                self.transitions.insert(id, transition);
+            }
+        }
+        self.clips.insert(
+            index,
+            Clip {
+                id,
+                source_start: source,
+                duration: duration.max(MIN_TRIM),
+                speed: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                frozen: true,
+                ..clip
+            },
+        );
+        self.selected = Some(id);
+        Some(id)
+    }
+
+    /// Whether `detach_audio` has sound to take from this clip.
+    pub fn can_detach_audio(&self, id: ClipId) -> bool {
+        let (media, volume, frozen) = if let Some((lane, clip)) = self.lane_clip(id) {
+            if lane.kind == LaneKind::Audio {
+                return false;
+            }
+            (clip.media, clip.volume, false)
+        } else if let Some(clip) = self.clips.iter().find(|clip| clip.id == id) {
+            (clip.media, clip.volume, clip.frozen)
+        } else {
+            return false;
+        };
+        volume > 0.0
+            && !frozen
+            && self.asset(media).is_some_and(|asset| asset.info.has_audio && asset.info.video.is_some())
+    }
+
+    /// Moves a video clip's sound to an audio lane, at the same moment and
+    /// with the same trim, speed, volume and fades; the clip goes silent.
+    /// Selects and returns the new sound clip.
+    pub fn detach_audio(&mut self, id: ClipId) -> Option<ClipId> {
+        if !self.can_detach_audio(id) {
+            return None;
+        }
+        let piece = match self.lane_clip(id) {
+            Some((lane, clip)) => Piece::lane(clip, lane),
+            None => Piece::main(&self.placed().find(|placed| placed.clip.id == id)?),
+        };
+        let lane = self.free_lane(LaneKind::Audio, piece.start, piece.duration);
+        let sound = self.next_id();
+        let clips = &mut self.lanes[lane].clips;
+        clips.push(LaneClip {
+            id: sound,
+            media: piece.media,
+            start: piece.start,
+            source_start: piece.source_start,
+            duration: piece.duration,
+            volume: piece.volume,
+            scale: 1.0,
+            position: (0.5, 0.5),
+            speed: piece.speed,
+            fade_in: piece.fade_in,
+            fade_out: piece.fade_out,
+            look: Look::default(),
+        });
+        clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+        self.set_volume(id, 0.0);
+        self.set_fades(id, 0.0, 0.0);
+        self.selected = Some(sound);
+        Some(sound)
+    }
+
+    /// The selected clip, to paste later.
+    pub fn copy_selected(&self) -> Option<CopiedClip> {
+        let id = self.selected?;
+        if let Some((lane, clip)) = self.lane_clip(id) {
+            return Some(CopiedClip::Lane(lane.kind, clip.clone()));
+        }
+        self.clips.iter().find(|clip| clip.id == id).cloned().map(CopiedClip::Main)
+    }
+
+    /// Pastes a copy: a main-track clip after the clip under `time` (or at
+    /// the end), any other at `time` on a lane with room. Selects it.
+    pub fn paste(&mut self, copied: &CopiedClip, time: f64) -> Option<ClipId> {
+        match copied {
+            CopiedClip::Main(clip) => {
+                self.asset(clip.media)?;
+                let under = self.clip_at(time).map(|placed| placed.clip.id);
+                let index = under.and_then(|id| self.clip_index(id)).map_or(self.clips.len(), |i| i + 1);
+                let id = self.next_id();
+                self.clips.insert(index, Clip { id, ..clip.clone() });
+                self.selected = Some(id);
+                Some(id)
+            }
+            CopiedClip::Lane(kind, clip) => {
+                self.asset(clip.media)?;
+                let start = time.max(0.0);
+                let lane = self.free_lane(*kind, start, clip.duration);
+                let id = self.next_id();
+                let clips = &mut self.lanes[lane].clips;
+                clips.push(LaneClip { id, start, ..clip.clone() });
+                clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+                self.selected = Some(id);
+                Some(id)
+            }
+        }
+    }
+
+    /// Copies the selected clip right after itself.
+    pub fn duplicate_selected(&mut self) -> Option<ClipId> {
+        let copied = self.copy_selected()?;
+        let time = match &copied {
+            CopiedClip::Main(clip) => self.placed().find(|placed| placed.clip.id == clip.id)?.start,
+            CopiedClip::Lane(_, clip) => clip.end(),
+        };
+        self.paste(&copied, time)
+    }
+
     /// Moves one edge of a clip by `delta` seconds, within its media.
     pub fn trim(&mut self, id: ClipId, edge: Edge, delta: f64) {
         let Some(index) = self.clip_index(id) else {
             return;
         };
-        let media_duration = self
-            .asset(self.clips[index].media)
-            .map_or(f64::INFINITY, |asset| asset.info.duration);
+        let endless = self.clips[index].frozen || self.is_still(self.clips[index].media);
+        let media_duration = self.source_length(self.clips[index].media);
         let clip = &mut self.clips[index];
         match edge {
+            // Held pictures have no start or end to run into.
+            _ if endless => {
+                let delta = if edge == Edge::Start { -delta } else { delta };
+                clip.duration = (clip.duration + delta).max(MIN_TRIM);
+            }
             Edge::Start => {
                 let delta = delta
                     .max(-clip.source_start / clip.speed)
@@ -584,7 +822,9 @@ impl VideoTrack {
         let main = self.clips.iter().map(|clip| clip.media);
         let lanes = self.lanes.iter().flat_map(|lane| lane.clips.iter().map(|clip| clip.media));
         main.chain(lanes)
-            .find_map(|media| self.asset(media).and_then(|asset| asset.info.video))
+            .find_map(|media| {
+                self.asset(media).filter(|asset| !asset.info.still).and_then(|asset| asset.info.video)
+            })
             .map_or(30.0, |video| video.frame_rate)
     }
 
@@ -608,6 +848,7 @@ impl VideoTrack {
             path: asset.path.clone(),
             time: placed.source_time(time),
             fill: placed.clip.fit == FitMode::Fill,
+            look: placed.clip.look,
         })
     }
 
@@ -662,14 +903,9 @@ impl VideoTrack {
         Some((&self.lanes[lane], &self.lanes[lane].clips[index]))
     }
 
-    /// Puts a whole media file on a lane of `kind` at `start`: the first
-    /// lane where it fits, or a new one on top. Selects it.
-    pub fn add_to_lane(&mut self, kind: LaneKind, media: MediaId, start: f64) -> Option<ClipId> {
-        let duration = self.asset(media)?.info.duration;
-        if duration <= 0.0 {
-            return None;
-        }
-        let start = start.max(0.0);
+    /// The first lane of `kind` with room for `duration` at `start`, or a
+    /// new one on top.
+    fn free_lane(&mut self, kind: LaneKind, start: f64, duration: f64) -> usize {
         let end = start + duration;
         let free = |lane: &Lane| {
             lane.kind == kind
@@ -678,20 +914,29 @@ impl VideoTrack {
                     .iter()
                     .all(|clip| clip.end() <= start + 1e-9 || clip.start >= end - 1e-9)
         };
-        let lane = match self.lanes.iter().position(free) {
-            Some(lane) => lane,
-            None => {
-                let id = self.next_id();
-                self.lanes.push(Lane {
-                    id,
-                    kind,
-                    muted: false,
-                    duck: false,
-                    clips: Vec::new(),
-                });
-                self.lanes.len() - 1
-            }
-        };
+        if let Some(lane) = self.lanes.iter().position(free) {
+            return lane;
+        }
+        let id = self.next_id();
+        self.lanes.push(Lane {
+            id,
+            kind,
+            muted: false,
+            duck: false,
+            clips: Vec::new(),
+        });
+        self.lanes.len() - 1
+    }
+
+    /// Puts a whole media file on a lane of `kind` at `start`: the first
+    /// lane where it fits, or a new one on top. Selects it.
+    pub fn add_to_lane(&mut self, kind: LaneKind, media: MediaId, start: f64) -> Option<ClipId> {
+        let duration = self.asset(media)?.info.duration;
+        if duration <= 0.0 {
+            return None;
+        }
+        let start = start.max(0.0);
+        let lane = self.free_lane(kind, start, duration);
         let id = self.next_id();
         let clips = &mut self.lanes[lane].clips;
         clips.push(LaneClip {
@@ -706,6 +951,7 @@ impl VideoTrack {
             speed: 1.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            look: Look::default(),
         });
         clips.sort_by(|a, b| a.start.total_cmp(&b.start));
         self.selected = Some(id);
@@ -738,18 +984,17 @@ impl VideoTrack {
             return;
         };
         let (before, after) = self.room(lane, index);
-        let media_duration = self
-            .asset(self.lanes[lane].clips[index].media)
-            .map_or(f64::INFINITY, |asset| asset.info.duration);
+        let still = self.is_still(self.lanes[lane].clips[index].media);
+        let media_duration = self.source_length(self.lanes[lane].clips[index].media);
         let clip = &mut self.lanes[lane].clips[index];
         match edge {
             Edge::Start => {
                 let delta = delta
-                    .max(-clip.source_start / clip.speed)
+                    .max(if still { f64::NEG_INFINITY } else { -clip.source_start / clip.speed })
                     .max(before - clip.start)
                     .min(clip.duration - MIN_TRIM);
                 clip.start += delta;
-                clip.source_start += delta * clip.speed;
+                clip.source_start = if still { 0.0 } else { clip.source_start + delta * clip.speed };
                 clip.duration -= delta;
             }
             Edge::End => {
@@ -813,6 +1058,9 @@ impl VideoTrack {
     /// Changes a clip's speed, keeping the same stretch of media: it gets
     /// shorter when faster. On a lane it stops at the next clip.
     pub fn set_speed(&mut self, id: ClipId, speed: f64) {
+        if self.is_held(id) {
+            return;
+        }
         let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
         if let Some((lane, index)) = self.lane_position(id) {
             let (_, after) = self.room(lane, index);
@@ -887,6 +1135,7 @@ impl VideoTrack {
                         path: asset.path.clone(),
                         time: clip.source_time(time),
                         fill: false,
+                        look: clip.look,
                     },
                     scale: clip.scale,
                     position: clip.position,
@@ -954,7 +1203,7 @@ impl VideoTrack {
         let skip = (time - piece.start).max(0.0);
         Some(AudioSource {
             path: asset.path.clone(),
-            has_audio: asset.info.has_audio && (heard || piece.volume > 0.0),
+            has_audio: asset.info.has_audio && !piece.silent && (heard || piece.volume > 0.0),
             start: (piece.start - time).max(0.0),
             source_start: piece.source_start + skip * piece.speed,
             duration: piece.duration - skip,
@@ -996,6 +1245,8 @@ struct Piece {
     fade_in: f64,
     fade_out: f64,
     duck: bool,
+    /// A freeze frame: it only keeps time.
+    silent: bool,
 }
 
 impl Piece {
@@ -1011,6 +1262,7 @@ impl Piece {
             fade_in: clip.fade_in,
             fade_out: clip.fade_out,
             duck: false,
+            silent: clip.frozen,
         }
     }
 
@@ -1025,6 +1277,7 @@ impl Piece {
             fade_in: clip.fade_in,
             fade_out: clip.fade_out,
             duck: lane.duck,
+            silent: false,
         }
     }
 }
@@ -1063,6 +1316,7 @@ mod tests {
             duration,
             video: None,
             has_audio: true,
+            still: false,
         }
     }
 
@@ -1157,6 +1411,7 @@ mod tests {
                 frame_rate: 30.0,
             }),
             has_audio: false,
+            still: false,
         }
     }
 
@@ -1371,5 +1626,139 @@ mod tests {
         let right = track.split_at(4.0).unwrap();
         assert_eq!(track.timing(first).unwrap().1..track.timing(first).unwrap().2, 1.0..0.0);
         assert_eq!(track.timing(right).unwrap().2, 3.0, "6 s right half: at most 3 s");
+    }
+
+    fn picture(still: bool) -> media::MediaInfo {
+        media::MediaInfo {
+            duration: 5.0,
+            video: Some(media::VideoInfo { width: 160, height: 90, frame_rate: 25.0 }),
+            has_audio: !still,
+            still,
+        }
+    }
+
+    #[test]
+    fn photos_stretch_to_any_length() {
+        let mut track = VideoTrack::default();
+        let photo = track.add_media("logo.png".into(), picture(true));
+        let main = track.append(photo).unwrap();
+        track.trim(main, Edge::End, 55.0);
+        assert_eq!(track.main_duration(), 60.0);
+        track.trim(main, Edge::Start, -10.0);
+        assert_eq!(track.main_duration(), 70.0);
+        let over = track.add_to_lane(LaneKind::Video, photo, 20.0).unwrap();
+        track.trim_lane_clip(over, Edge::Start, -8.0);
+        let (_, clip) = track.lane_clip(over).unwrap();
+        assert_eq!((clip.start, clip.duration, clip.source_start), (12.0, 13.0, 0.0));
+        // Speed would only change its length behind the user's back.
+        track.set_speed(over, 2.0);
+        assert_eq!(track.lane_clip(over).unwrap().1.duration, 13.0);
+        assert_eq!(track.frame_rate(), 30.0, "a photo sets no frame rate");
+    }
+
+    #[test]
+    fn a_freeze_frame_holds_the_picture_in_silence() {
+        let mut track = VideoTrack::default();
+        let video = track.add_media("a.mp4".into(), picture(false));
+        track.append(video);
+        let frozen = track.freeze_at(2.0, 3.0).unwrap();
+        assert_eq!(track.main_duration(), 8.0);
+        let time_at = |t: f64| match track.frame_plan(t) {
+            FramePlan::Single(source) => source.time,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((time_at(1.0), time_at(2.5), time_at(4.9)), (1.0, 2.0, 2.0));
+        assert!((time_at(6.0) - 3.0).abs() < 1e-9, "the rest plays on after it");
+        let heard: Vec<bool> = track.audio_plan(0.0).iter().map(|s| s.has_audio).collect();
+        assert_eq!(heard, [true, false, true]);
+        assert_eq!(track.selected(), Some(frozen));
+        // Splitting it keeps the same picture on both sides.
+        track.split_at(3.0).unwrap();
+        let FramePlan::Single(source) = track.frame_plan(4.0) else { panic!() };
+        assert_eq!(source.time, 2.0);
+    }
+
+    #[test]
+    fn freezing_at_an_edge_goes_beside_the_clip() {
+        let mut track = VideoTrack::default();
+        let video = track.add_media("a.mp4".into(), picture(false));
+        let clip = track.append(video).unwrap();
+        let first = track.freeze_at(0.0, 1.0).unwrap();
+        assert_eq!((track.clip_index(first), track.clip_index(clip)), (Some(0), Some(1)));
+        let last = track.freeze_at(5.99, 1.0).unwrap();
+        assert_eq!(track.clip_index(last), Some(2));
+        assert_eq!(track.main_duration(), 7.0);
+    }
+
+    #[test]
+    fn copies_keep_their_settings() {
+        let mut track = VideoTrack::default();
+        let video = track.add_media("a.mp4".into(), picture(false));
+        let first = track.append(video).unwrap();
+        track.append(video);
+        let look = Look { opacity: 0.5, ..Look::default() };
+        track.set_look(first, look);
+        track.set_speed(first, 2.0);
+        track.select(Some(first));
+        let copy = track.duplicate_selected().unwrap();
+        assert_eq!(track.clip_index(copy), Some(1));
+        assert_eq!(track.look(copy), Some(look));
+        assert_eq!(track.main_duration(), 10.0);
+
+        let over = track.add_to_lane(LaneKind::Video, video, 1.0).unwrap();
+        let next = track.duplicate_selected().unwrap();
+        assert_eq!(track.lane_clip(next).unwrap().1.start, 6.0);
+        // Pasted over itself, it needs a lane of its own.
+        track.select(Some(over));
+        let copied = track.copy_selected().unwrap();
+        track.paste(&copied, 2.0).unwrap();
+        assert_eq!(track.lanes().len(), 2);
+        // Media that is gone can't be pasted.
+        assert!(VideoTrack::default().paste(&copied, 0.0).is_none());
+    }
+
+    #[test]
+    fn projects_from_before_looks_still_load() {
+        let mut track = VideoTrack::default();
+        let video = track.add_media("a.mp4".into(), picture(false));
+        track.append(video);
+        track.add_to_lane(LaneKind::Video, video, 0.0);
+        let mut json = serde_json::to_value(&track).unwrap();
+        for clip in ["/clips/0", "/lanes/0/clips/0"] {
+            let clip = json.pointer_mut(clip).unwrap().as_object_mut().unwrap();
+            clip.remove("look");
+            clip.remove("frozen");
+        }
+        json.pointer_mut("/media/0/info").unwrap().as_object_mut().unwrap().remove("still");
+        let loaded: VideoTrack = serde_json::from_value(json).unwrap();
+        assert!(loaded.content_eq(&track));
+    }
+
+    #[test]
+    fn detached_audio_sounds_the_same() {
+        let mut track = VideoTrack::default();
+        let video = track.add_media("a.mp4".into(), picture(false));
+        track.append(video);
+        let clip = track.append(video).unwrap();
+        track.trim(clip, Edge::Start, 1.0);
+        track.set_speed(clip, 2.0);
+        track.set_volume(clip, 0.7);
+        track.set_fades(clip, 0.5, 0.25);
+        let heard = |track: &VideoTrack| -> Vec<AudioSource> {
+            let mut plan = track.audio_plan(0.0);
+            plan.retain(|source| source.has_audio);
+            plan
+        };
+        let before = heard(&track);
+        let sound = track.detach_audio(clip).unwrap();
+        assert_eq!(heard(&track), before);
+        let (lane, placed) = track.lane_clip(sound).unwrap();
+        assert_eq!((lane.kind, placed.start, placed.duration), (LaneKind::Audio, 5.0, 2.0));
+        // Nothing left to take, from either.
+        assert!(track.detach_audio(clip).is_none() && track.detach_audio(sound).is_none());
+        // The video can go and the sound stays.
+        track.select(Some(clip));
+        track.delete_selected();
+        assert!(track.lane_clip(sound).is_some());
     }
 }

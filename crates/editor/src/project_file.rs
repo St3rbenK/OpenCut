@@ -14,7 +14,8 @@ use crate::video_track::{MediaId, VideoTrack};
 
 pub const EXTENSION: &str = "opencut";
 const FORMAT: &str = "opencut-project";
-const VERSION: u32 = 1;
+/// 2: looks, freeze frames, photos and more transitions.
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -152,6 +153,7 @@ mod tests {
             duration: 3.0,
             video: Some(media::VideoInfo { width: 160, height: 90, frame_rate: 30.0 }),
             has_audio: true,
+            still: false,
         };
         let mut video = VideoTrack::default();
         let id = video.add_media(media.to_path_buf(), info);

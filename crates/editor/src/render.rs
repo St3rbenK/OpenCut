@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use media::{VideoDecoder, VideoFrame};
 
+use crate::look::{Look, apply, for_rows};
 use crate::video_track::{FramePlan, FrameSource, Overlay, TransitionKind};
 
 /// Open decoders, one per file and side of a transition (so a transition
@@ -46,7 +47,9 @@ impl Decoders {
             };
             self.open.insert(key.clone(), decoder);
         }
-        self.open.get_mut(&key)?.frame_at(source.time).ok().flatten()
+        let mut frame = self.open.get_mut(&key)?.frame_at(source.time).ok().flatten()?;
+        apply(&source.look, &mut frame.bgra, frame.width as usize);
+        Some(frame)
     }
 
     /// The finished frame: `plan` for the main track, then each overlay
@@ -57,7 +60,7 @@ impl Decoders {
         for (index, overlay) in overlays.iter().enumerate() {
             let side = 2 + index.min(200) as u8;
             if let Some(frame) = self.frame(&overlay.source, side) {
-                paste_scaled(&mut canvas, width, height, &frame, overlay.scale, overlay.position);
+                paste(&mut canvas, width, height, &frame, overlay_box(&frame, width, height, overlay), &overlay.source.look);
             }
         }
         canvas
@@ -70,7 +73,7 @@ impl Decoders {
             FramePlan::Black => layer(width, height, None),
             FramePlan::Single(source) => {
                 let frame = self.frame(source, 0);
-                layer(width, height, frame.as_ref())
+                placed(width, height, Some(source), frame.as_ref())
             }
             FramePlan::Blend {
                 from,
@@ -78,14 +81,36 @@ impl Decoders {
                 kind,
                 progress,
             } => {
-                let from = from.as_ref().and_then(|source| self.frame(source, 0));
-                let to = to.as_ref().and_then(|source| self.frame(source, 1));
-                let a = layer(width, height, from.as_ref());
-                let b = layer(width, height, to.as_ref());
+                let from_frame = from.as_ref().and_then(|source| self.frame(source, 0));
+                let to_frame = to.as_ref().and_then(|source| self.frame(source, 1));
+                let a = placed(width, height, from.as_ref(), from_frame.as_ref());
+                let b = placed(width, height, to.as_ref(), to_frame.as_ref());
                 blend(*kind, *progress, &a, &b, width, height)
             }
         }
     }
+}
+
+/// Black with `frame` on it, placed the way its look says.
+fn placed(width: u32, height: u32, source: Option<&FrameSource>, frame: Option<&VideoFrame>) -> Vec<u8> {
+    let (Some(source), Some(frame)) = (source, frame) else {
+        return layer(width, height, None);
+    };
+    let look = &source.look;
+    // The common case: nothing to turn, resize or blend.
+    if look.in_place() && look.key.is_none() && !media::is_still(&source.path) {
+        return layer(width, height, Some(frame));
+    }
+    let mut canvas = layer(width, height, None);
+    let target = Target {
+        center: (
+            width as f32 * (0.5 + look.offset.0),
+            height as f32 * (0.5 + look.offset.1),
+        ),
+        size: (frame.width as f32 * look.zoom, frame.height as f32 * look.zoom),
+    };
+    paste(&mut canvas, width, height, frame, target, look);
+    canvas
 }
 
 /// Black with `frame` centered on it; a frame bigger than the canvas
@@ -111,42 +136,86 @@ pub fn layer(width: u32, height: u32, frame: Option<&VideoFrame>) -> Vec<u8> {
     canvas
 }
 
-/// Pastes `frame` scaled by `scale`, centered on `position` (0..1 of the
-/// canvas) and kept inside it. Bilinear sampling.
-pub fn paste_scaled(
-    canvas: &mut [u8],
-    width: u32,
-    height: u32,
-    frame: &VideoFrame,
-    scale: f32,
-    position: (f32, f32),
-) {
-    let target_w = ((frame.width as f32 * scale).round() as usize).clamp(1, width as usize);
-    let target_h = ((frame.height as f32 * scale).round() as usize).clamp(1, height as usize);
-    let (w, h) = (width as usize, height as usize);
-    let left = ((position.0 * w as f32 - target_w as f32 / 2.0).round() as isize)
-        .clamp(0, (w - target_w) as isize) as usize;
-    let top = ((position.1 * h as f32 - target_h as f32 / 2.0).round() as isize)
-        .clamp(0, (h - target_h) as isize) as usize;
-    let (sw, sh) = (frame.width as usize, frame.height as usize);
-    let sample = |x: usize, y: usize, channel: usize| frame.bgra[(y * sw + x) * 4 + channel] as f32;
-    for ty in 0..target_h {
-        let fy = ((ty as f32 + 0.5) * sh as f32 / target_h as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-        let (y0, wy) = (fy.floor() as usize, fy.fract());
-        let y1 = (y0 + 1).min(sh - 1);
-        for tx in 0..target_w {
-            let fx = ((tx as f32 + 0.5) * sw as f32 / target_w as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-            let (x0, wx) = (fx.floor() as usize, fx.fract());
-            let x1 = (x0 + 1).min(sw - 1);
-            let out = ((top + ty) * w + left + tx) * 4;
-            for channel in 0..3 {
-                let top_row = sample(x0, y0, channel) * (1.0 - wx) + sample(x1, y0, channel) * wx;
-                let bottom_row = sample(x0, y1, channel) * (1.0 - wx) + sample(x1, y1, channel) * wx;
-                canvas[out + channel] = (top_row * (1.0 - wy) + bottom_row * wy).round() as u8;
-            }
-            canvas[out + 3] = 255;
-        }
+/// Where a picture goes on the canvas, in canvas pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    pub center: (f32, f32),
+    /// Before turning.
+    pub size: (f32, f32),
+}
+
+/// Where an overlay goes: its scale and position (0..1 of the canvas),
+/// kept inside the frame, then moved and zoomed as its look says.
+fn overlay_box(frame: &VideoFrame, width: u32, height: u32, overlay: &Overlay) -> Target {
+    let look = &overlay.source.look;
+    let along = |size: u32, canvas: u32, position: f32, offset: f32| {
+        let size = (size as f32 * overlay.scale).round().clamp(1.0, canvas as f32);
+        let start = (position * canvas as f32 - size / 2.0).round().clamp(0.0, canvas as f32 - size);
+        (start + size / 2.0 + offset * canvas as f32, size * look.zoom)
+    };
+    let (cx, w) = along(frame.width, width, overlay.position.0, look.offset.0);
+    let (cy, h) = along(frame.height, height, overlay.position.1, look.offset.1);
+    Target { center: (cx, cy), size: (w, h) }
+}
+
+/// Draws `frame` over the canvas at `target`, turned, mirrored and blended
+/// as `look` says. Bilinear sampling; alpha is premultiplied.
+pub fn paste(canvas: &mut [u8], width: u32, height: u32, frame: &VideoFrame, target: Target, look: &Look) {
+    let (tw, th) = target.size;
+    let opacity = look.opacity.clamp(0.0, 1.0);
+    if tw < 1.0 || th < 1.0 || opacity <= 0.0 {
+        return;
     }
+    let (sin, cos) = look.rotation.to_radians().sin_cos();
+    let (sw, sh) = (frame.width as usize, frame.height as usize);
+    let (cx, cy) = target.center;
+    // Source pixels per canvas pixel; negative mirrors.
+    let step_x = sw as f32 / tw * if look.flip_h { -1.0 } else { 1.0 };
+    let step_y = sh as f32 / th * if look.flip_v { -1.0 } else { 1.0 };
+    // The canvas area the turned picture can touch.
+    let reach = |a: f32, b: f32| (a.abs() + b.abs()) / 2.0 + 1.0;
+    let (rx, ry) = (reach(tw * cos, th * sin), reach(tw * sin, th * cos));
+    let span = |center: f32, reach: f32, size: u32| {
+        let from = (center - reach).floor().clamp(0.0, size as f32) as usize;
+        let to = (center + reach).ceil().clamp(0.0, size as f32) as usize;
+        from..to
+    };
+    let (columns, lines) = (span(cx, rx, width), span(cy, ry, height));
+    let alpha = (opacity * 256.0).round() as u32;
+    let row = width as usize * 4;
+    let pixel = |x: usize, y: usize| {
+        let at = (y * sw + x) * 4;
+        [0, 1, 2, 3].map(|c| frame.bgra[at + c] as f32)
+    };
+    for_rows(&mut canvas[lines.start * row..lines.end * row], row, |line, out| {
+        let dy = (lines.start + line) as f32 + 0.5 - cy;
+        for x in columns.clone() {
+            let dx = x as f32 + 0.5 - cx;
+            // Back from the canvas to the picture.
+            let u = (dx * cos + dy * sin) * step_x + sw as f32 / 2.0;
+            let v = (dy * cos - dx * sin) * step_y + sh as f32 / 2.0;
+            if u < 0.0 || v < 0.0 || u >= sw as f32 || v >= sh as f32 {
+                continue;
+            }
+            let fx = (u - 0.5).clamp(0.0, (sw - 1) as f32);
+            let fy = (v - 0.5).clamp(0.0, (sh - 1) as f32);
+            let (x0, y0) = (fx as usize, fy as usize);
+            let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+            let (wx, wy) = (fx - x0 as f32, fy - y0 as f32);
+            let [a, b, c, d] = [pixel(x0, y0), pixel(x1, y0), pixel(x0, y1), pixel(x1, y1)];
+            let value = |i: usize| {
+                let top = a[i] + (b[i] - a[i]) * wx;
+                let bottom = c[i] + (d[i] - c[i]) * wx;
+                (top + (bottom - top) * wy + 0.5) as u32
+            };
+            let left = 255 - ((value(3) * alpha) >> 8).min(255);
+            let out = &mut out[x * 4..x * 4 + 4];
+            for (i, under) in out.iter_mut().take(3).enumerate() {
+                *under = (((value(i) * alpha) >> 8) + (*under as u32 * left + 127) / 255).min(255) as u8;
+            }
+            out[3] = 255;
+        }
+    });
 }
 
 /// `a` giving way to `b` at `progress` (0 → 1).
@@ -162,12 +231,13 @@ pub fn blend(
     let (w, h) = (width as usize, height as usize);
     match kind {
         TransitionKind::Dissolve => mix(a, b, p),
-        TransitionKind::FadeBlack => {
-            let black = [0u8, 0, 0, 255].repeat(w * h);
+        TransitionKind::FadeBlack | TransitionKind::FadeWhite => {
+            let value = if kind == TransitionKind::FadeWhite { 255 } else { 0 };
+            let plain = [value, value, value, 255].repeat(w * h);
             if p < 0.5 {
-                mix(a, &black, p * 2.0)
+                mix(a, &plain, p * 2.0)
             } else {
-                mix(&black, b, p * 2.0 - 1.0)
+                mix(&plain, b, p * 2.0 - 1.0)
             }
         }
         TransitionKind::WipeLeft => {
@@ -177,6 +247,53 @@ pub fn blend(
             for y in 0..h {
                 let row = y * w * 4;
                 out[row..row + edge * 4].copy_from_slice(&b[row..row + edge * 4]);
+            }
+            out
+        }
+        TransitionKind::WipeRight => {
+            // `b` is revealed from the right edge.
+            let edge = w - (p * w as f32).round() as usize;
+            let mut out = a.to_vec();
+            for y in 0..h {
+                let row = y * w * 4;
+                out[row + edge * 4..row + w * 4].copy_from_slice(&b[row + edge * 4..row + w * 4]);
+            }
+            out
+        }
+        // Sliding right is sliding left backwards, with the sides swapped.
+        TransitionKind::SlideRight => {
+            blend(TransitionKind::SlideLeft, 1.0 - p, b, a, width, height)
+        }
+        TransitionKind::SlideUp => {
+            let shift = (p * h as f32).round() as usize * w * 4;
+            [&a[shift..], &b[..shift]].concat()
+        }
+        TransitionKind::SlideDown => blend(TransitionKind::SlideUp, 1.0 - p, b, a, width, height),
+        TransitionKind::Zoom => {
+            // `a` rushes past the viewer while `b` shows through.
+            let picture = VideoFrame { width, height, bgra: a.to_vec(), time: 0.0 };
+            let grown = 1.0 + p * p * 1.5;
+            let target = Target {
+                center: (width as f32 / 2.0, height as f32 / 2.0),
+                size: (width as f32 * grown, height as f32 * grown),
+            };
+            let mut out = b.to_vec();
+            let look = Look { opacity: 1.0 - p, ..Look::default() };
+            paste(&mut out, width, height, &picture, target, &look);
+            out
+        }
+        TransitionKind::Circle => {
+            // `b` opens from the center.
+            let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+            let radius = p * (cx * cx + cy * cy).sqrt();
+            let mut out = a.to_vec();
+            for y in 0..h {
+                let dy = y as f32 + 0.5 - cy;
+                let half = (radius * radius - dy * dy).max(0.0).sqrt();
+                let from = (cx - half).round().max(0.0) as usize;
+                let to = ((cx + half).round() as usize).min(w);
+                let row = y * w * 4;
+                out[row + from * 4..row + to * 4].copy_from_slice(&b[row + from * 4..row + to * 4]);
             }
             out
         }
@@ -258,7 +375,13 @@ mod tests {
         };
         let mut canvas = [0u8, 0, 0, 255].repeat(8 * 8);
         // Half size in the top-right corner (pushed inside the frame).
-        paste_scaled(&mut canvas, 8, 8, &frame, 0.5, (1.0, 0.0));
+        let overlay = Overlay {
+            source: FrameSource { path: "a.mp4".into(), time: 0.0, fill: false, look: Look::default() },
+            scale: 0.5,
+            position: (1.0, 0.0),
+        };
+        let target = overlay_box(&frame, 8, 8, &overlay);
+        paste(&mut canvas, 8, 8, &frame, target, &overlay.source.look);
         let px = |x: usize, y: usize| canvas[(y * 8 + x) * 4];
         assert_eq!((px(6, 0), px(7, 1)), (200, 200));
         assert_eq!((px(5, 0), px(6, 2)), (0, 0));
@@ -276,5 +399,49 @@ mod tests {
         let frame = VideoFrame { width: 6, height: 2, bgra, time: 0.0 };
         let out = layer(2, 2, Some(&frame));
         assert_eq!((out[0], out[4]), (2, 3), "the middle two columns");
+    }
+
+    /// A 4x2 picture, columns 10, 20, 30, 40, on an 8x8 canvas.
+    fn pasted(look: Look, center: (f32, f32)) -> impl Fn(usize, usize) -> u8 {
+        let row: Vec<u8> = [10u8, 20, 30, 40].iter().flat_map(|&v| [v, v, v, 255]).collect();
+        let frame = VideoFrame { width: 4, height: 2, bgra: row.repeat(2), time: 0.0 };
+        let mut canvas = [0u8, 0, 0, 255].repeat(64);
+        paste(&mut canvas, 8, 8, &frame, Target { center, size: (4.0, 2.0) }, &look);
+        move |x, y| canvas[(y * 8 + x) * 4]
+    }
+
+    #[test]
+    fn pictures_turn_mirror_and_fade() {
+        let center = (4.0, 4.0);
+        let plain = pasted(Look::default(), center);
+        assert_eq!([2, 3, 4, 5].map(|x| plain(x, 3)), [10, 20, 30, 40]);
+        assert_eq!((plain(1, 3), plain(2, 2)), (0, 0));
+
+        let mirrored = pasted(Look { flip_h: true, ..Look::default() }, center);
+        assert_eq!([2, 3, 4, 5].map(|x| mirrored(x, 3)), [40, 30, 20, 10]);
+
+        // Clockwise: what was on the left is on top.
+        let turned = pasted(Look { rotation: 90.0, ..Look::default() }, center);
+        assert_eq!([2, 3, 4, 5].map(|y| turned(3, y)), [10, 20, 30, 40]);
+        assert_eq!(turned(2, 3), 0);
+
+        let faded = pasted(Look { opacity: 0.5, ..Look::default() }, center);
+        assert_eq!(faded(5, 3), 20);
+
+        // Partly or wholly outside is fine.
+        assert_eq!(pasted(Look::default(), (0.0, 0.0))(1, 0), 40);
+        assert_eq!(pasted(Look::default(), (-50.0, 90.0))(0, 0), 0);
+    }
+
+    #[test]
+    fn every_transition_starts_at_a_and_ends_at_b() {
+        let (w, h) = (12, 8);
+        let (a, b) = (solid(40, w, h), solid(200, w, h));
+        for kind in TransitionKind::ALL {
+            let at = |p| blend(kind, p, &a, &b, w as u32, h as u32);
+            assert_eq!(at(0.0), a, "{kind:?} starts");
+            assert_eq!(at(1.0), b, "{kind:?} ends");
+            assert_eq!(at(0.4).len(), a.len(), "{kind:?}");
+        }
     }
 }

@@ -259,6 +259,23 @@ impl CaptionTrack {
         id
     }
 
+    /// Pastes copies of items so the first starts at `start`, and selects
+    /// them.
+    pub fn paste(&mut self, items: &[Caption], start: f64) {
+        let Some(first) = items.iter().map(|item| item.start).min_by(f64::total_cmp) else {
+            return;
+        };
+        self.selected.clear();
+        for item in items {
+            let from = item.start - first + start;
+            let id = self.push(from, from + item.end - item.start, item.text.clone(), item.style);
+            if let Some(added) = self.captions.iter_mut().find(|added| added.id == id) {
+                added.anchor = item.anchor;
+            }
+            self.selected.insert(id);
+        }
+    }
+
     pub fn set_text(&mut self, id: CaptionId, text: String) {
         if let Some(item) = self.captions.iter_mut().find(|item| item.id == id) {
             item.text = text;
@@ -640,5 +657,19 @@ mod tests {
         assert_eq!(texts[0], "Welcome to OpenCut.");
         assert_eq!(texts[1], "new");
         assert_eq!(texts.len(), 7 - 2 + 1);
+    }
+
+    #[test]
+    fn pasting_keeps_spacing_style_and_place() {
+        let mut track = CaptionTrack::default();
+        let style = CaptionStyle { bold: true, ..CaptionStyle::default() };
+        track.add_text(1.0, 2.0, "a".into(), style, (0.2, 0.3));
+        track.add_text(4.0, 1.0, "b".into(), style, (0.5, 0.5));
+        track.select_all();
+        let copied: Vec<Caption> = track.selected_captions().cloned().collect();
+        track.paste(&copied, 10.0);
+        let pasted: Vec<_> = track.selected_captions().map(|c| (c.start, c.end, c.anchor, c.style.bold)).collect();
+        assert_eq!(pasted, [(10.0, 12.0, Some((0.2, 0.3)), true), (13.0, 14.0, Some((0.5, 0.5)), true)]);
+        assert_eq!(track.captions().len(), 4);
     }
 }

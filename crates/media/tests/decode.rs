@@ -85,3 +85,18 @@ fn peaks_outline_the_sound() {
     let loud = peaks.iter().filter(|p| **p > 0.05).count();
     assert!(loud > peaks.len() * 9 / 10, "the tone plays throughout");
 }
+
+/// Recorded sideways (128x96, red left, blue right) with a note to show it
+/// turned a quarter counterclockwise, as phones do.
+#[test]
+fn portrait_recordings_stand_upright() {
+    let path = fixture().with_file_name("portrait.mp4");
+    let video = media::probe(&path).unwrap().video.unwrap();
+    assert_eq!((video.width, video.height), (96, 128));
+    let mut decoder = media::VideoDecoder::open(&path, 48, 64).unwrap();
+    let frame = decoder.frame_at(0.5).unwrap().unwrap();
+    assert_eq!((frame.width, frame.height), (48, 64));
+    let pixel = |x: usize, y: usize| &frame.bgra[(y * 48 + x) * 4..][..3];
+    assert!(pixel(24, 8)[0] > 200, "blue on top");
+    assert!(pixel(24, 56)[2] > 200, "red below");
+}

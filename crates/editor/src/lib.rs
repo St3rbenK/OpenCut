@@ -10,7 +10,10 @@ pub mod caption_render;
 pub mod captions;
 pub mod export;
 pub mod history;
+pub mod look;
 pub mod mixer;
+#[cfg(target_os = "linux")]
+pub mod openh264;
 pub mod paths;
 pub mod project_file;
 pub mod render;

@@ -12,13 +12,20 @@ use ffmpeg_next as ffmpeg;
 
 mod audio;
 mod encode;
+mod still;
 mod video;
 
 pub use audio::AudioDecoder;
 pub use encode::{EncodeSettings, Encoder};
+#[cfg(target_os = "linux")]
+pub use encode::set_openh264;
+pub use still::{STILL_DURATION, is_still};
 pub use video::{VideoDecoder, VideoFrame};
 
 pub type Error = ffmpeg::Error;
+
+/// FFmpeg's C API, for platform glue such as routing its log.
+pub use ffmpeg::ffi;
 
 /// Sets FFmpeg up once; every entry point calls it.
 pub fn init() {
@@ -36,6 +43,10 @@ pub struct MediaInfo {
     /// Present when the file has a video stream.
     pub video: Option<VideoInfo>,
     pub has_audio: bool,
+    /// A photo: `duration` is only how long it shows at first; a clip of
+    /// it can be made any length.
+    #[serde(default)]
+    pub still: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -48,6 +59,15 @@ pub struct VideoInfo {
 /// Reads a file's duration and streams without decoding it.
 pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
     init();
+    if is_still(path) {
+        let (width, height) = still::dimensions(path)?;
+        return Ok(MediaInfo {
+            duration: STILL_DURATION,
+            video: Some(VideoInfo { width, height, frame_rate: 30.0 }),
+            has_audio: false,
+            still: true,
+        });
+    }
     let input = ffmpeg::format::input(path)?;
     let mut duration = if input.duration() > 0 {
         input.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE)
@@ -64,9 +84,14 @@ pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
                 duration = stream.duration() as f64 * f64::from(stream.time_base());
             }
             let rate = stream.avg_frame_rate();
+            // Phones record sideways and note how to turn the picture.
+            let (width, height) = match quarter_turns(&stream) % 2 {
+                1 => (decoder.height(), decoder.width()),
+                _ => (decoder.width(), decoder.height()),
+            };
             Some(VideoInfo {
-                width: decoder.width(),
-                height: decoder.height(),
+                width,
+                height,
                 frame_rate: if rate.denominator() != 0 && rate.numerator() > 0 {
                     f64::from(rate)
                 } else {
@@ -84,6 +109,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
         duration,
         video,
         has_audio,
+        still: false,
     })
 }
 
@@ -119,6 +145,28 @@ fn stream_start(stream: &ffmpeg::format::stream::Stream) -> f64 {
     } else {
         start as f64 * f64::from(stream.time_base())
     }
+}
+
+/// Clockwise quarter turns the file asks for when showing the stream
+/// (the display matrix phones write for portrait video).
+fn quarter_turns(stream: &ffmpeg::format::stream::Stream) -> u8 {
+    use ffmpeg::ffi::{AVPacketSideDataType, av_packet_side_data_get};
+    // SAFETY: the stream outlives the call, and the matrix is nine i32s,
+    // checked by its size.
+    let matrix = unsafe {
+        let parameters = (*stream.as_ptr()).codecpar;
+        let data = av_packet_side_data_get(
+            (*parameters).coded_side_data,
+            (*parameters).nb_coded_side_data,
+            AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+        );
+        if data.is_null() || (*data).size < 9 * 4 {
+            return 0;
+        }
+        std::ptr::read_unaligned((*data).data as *const [i32; 9])
+    };
+    let angle = f64::from(matrix[1]).atan2(f64::from(matrix[0])).to_degrees();
+    (angle / 90.0).round().rem_euclid(4.0) as u8
 }
 
 /// Seeks the whole file to the keyframe at or before `seconds`.
