@@ -291,7 +291,9 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y nasm
           cargo install cargo-ndk --locked
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          # The runner's default NDK (27). The newest one, 30, refuses the
+          # target without an API level that ffmpeg-sys-next gives bindgen.
+          export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
           version="${TAG#desktop-v}"
           OPENCUT_VERSION="$version" apps/android/build-android.sh release
           mkdir -p dist
@@ -340,7 +342,13 @@ jobs:
             if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber && exit 0
             else
-              gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+              # Run by hand, the tag may not exist yet: create it at this commit.
+              if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
+                ref=--verify-tag
+              else
+                ref="--target=$GITHUB_SHA"
+              fi
+              gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" "$ref" --prerelease \
                 --title "OpenCut Desktop $TAG" --notes-file apps/desktop/RELEASE_NOTES.md && exit 0
             fi
             echo "attempt $attempt failed; retrying in $((attempt * 30)) s"

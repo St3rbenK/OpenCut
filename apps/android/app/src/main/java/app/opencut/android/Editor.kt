@@ -7,7 +7,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
-import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -43,15 +42,16 @@ class Editor(private val context: Context, private val scope: CoroutineScope) {
     private var audioThread: Thread? = null
     @Volatile private var audioRunning = false
 
-    init {
-        // Preview frames render off the main thread; only the newest
-        // request is served, so scrubbing never falls behind.
-        scope.launch(Dispatchers.Default) {
-            for (time in frames) {
-                val bitmap = Engine.toBitmap(Engine.renderFrame(handle, time, 720, 720))
-                withContext(Dispatchers.Main) { preview = bitmap }
-            }
+    // Preview frames render off the main thread; only the newest
+    // request is served, so scrubbing never falls behind.
+    private val renderJob = scope.launch(Dispatchers.Default) {
+        for (time in frames) {
+            val bitmap = Engine.toBitmap(Engine.renderFrame(handle, time, 720, 720))
+            withContext(Dispatchers.Main) { preview = bitmap }
         }
+    }
+
+    init {
         run(JSONObject().put("op", "state"))
     }
 
@@ -219,28 +219,30 @@ class Editor(private val context: Context, private val scope: CoroutineScope) {
         return Triple(o.optDouble("progress").toFloat(), o.optBoolean("done"), o.optString("error").takeIf { !o.isNull("error") })
     }
 
-    /** Moves the finished export into the gallery (Movies/OpenCut). */
+    /** Moves the finished export into the gallery (Movies/OpenCut). On failure the file stays, to try again. */
     fun publishExport(): Boolean {
         val source = exportFile ?: return false
         Engine.clearJobs(handle)
         val name = "OpenCut ${System.currentTimeMillis()}.mp4"
+        val resolver = context.contentResolver
+        var uri: Uri? = null
         val ok = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, name)
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/OpenCut")
-                }
-                val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
-                context.contentResolver.openOutputStream(uri)!!.use { out -> source.inputStream().use { it.copyTo(out) } }
-            } else {
-                val folder = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "OpenCut")
-                folder.mkdirs()
-                source.copyTo(File(folder, name), overwrite = true)
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/OpenCut")
             }
-            source.delete()
+            val entry = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
+            uri = entry
+            resolver.openOutputStream(entry)!!.use { out -> source.inputStream().use { it.copyTo(out) } }
         }.isSuccess
-        exportFile = null
+        if (ok) {
+            source.delete()
+            exportFile = null
+        } else {
+            // Don't leave a half-copied video in the gallery.
+            uri?.let { runCatching { resolver.delete(it, null, null) } }
+        }
         return ok
     }
 
@@ -267,8 +269,12 @@ class Editor(private val context: Context, private val scope: CoroutineScope) {
 
     fun close() {
         pause()
-        frames.close()
-        Engine.destroy(handle)
+        frames.cancel()
+        renderJob.cancel()
+        // A frame may still be rendering: free the engine once it returns.
+        // Every other call with the handle runs on the main thread, and
+        // exports, captions and playback work on their own copies.
+        renderJob.invokeOnCompletion { Engine.destroy(handle) }
     }
 }
 

@@ -411,6 +411,11 @@ private fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
     var quality by remember { mutableStateOf("recommended") }
     var progress by remember { mutableStateOf<Float?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
+    var unsaved by remember { mutableStateOf(false) }
+    fun publish(): String {
+        unsaved = !editor.publishExport()
+        return if (unsaved) "Could not save to the gallery" else "Saved to your gallery (Movies/OpenCut)"
+    }
     Title("Export")
     if (progress == null && result == null) {
         Label("Resolution")
@@ -437,7 +442,7 @@ private fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
                 progress = status.first
                 if (status.second) {
                     result = status.third?.let { "Export failed: $it" }
-                        ?: if (editor.publishExport()) "Saved to your gallery (Movies/OpenCut)" else "Could not save to the gallery"
+                        ?: publish()
                     editor.clearJobs()
                     progress = null
                     break
@@ -448,6 +453,7 @@ private fun ExportSheet(editor: Editor, onDismiss: () -> Unit) {
     result?.let {
         Text(it, color = Color.White)
         Spacer(Modifier.height(8.dp))
+        if (unsaved) TextButton(onClick = { result = publish() }) { Text("Try again") }
         Button(onClick = onDismiss) { Text("Done") }
     }
 }

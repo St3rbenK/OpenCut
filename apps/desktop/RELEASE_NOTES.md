@@ -36,8 +36,9 @@ Projects saved by this version don't open in older ones; older projects open her
 - **macOS 11+** (Apple silicon + Intel): open the `.dmg` and drag OpenCut onto Applications
 - **Linux** (x86_64, glibc 2.35 or newer, Vulkan): unpack the `.tar.gz` and run `./install.sh`, or start
   `./opencut-desktop` straight from the folder
-- **Android 7.0+** (early preview; exporting is still being checked on some phones):
-  `OpenCut-…-android.apk`
+- **Android 10+** (early preview; exporting is still being checked on some phones):
+  `OpenCut-…-android.apk`. Before installing a later version you will have to uninstall this one, which
+  deletes the projects in the app: the signing key still changes between versions.
 
 These builds are not code-signed yet.
 - macOS: right-click OpenCut.app → Open the first time, or run `xattr -cr /Applications/OpenCut.app`.

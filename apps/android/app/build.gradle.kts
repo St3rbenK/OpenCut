@@ -13,7 +13,8 @@ android {
 
     defaultConfig {
         applicationId = "app.opencut.android"
-        minSdk = 24
+        // Saving to the gallery needs no permission from Android 10 on.
+        minSdk = 29
         targetSdk = 35
         versionName = appVersion
         versionCode = appVersion.split(".").fold(0) { code, part -> code * 100 + (part.toIntOrNull() ?: 0) }

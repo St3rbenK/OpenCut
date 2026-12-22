@@ -4,7 +4,7 @@ A CapCut-style editor for phones on the same Rust engine as the desktop app
 (`crates/editor`, reached over JNI from `apps/android/rust`). The UI is
 Kotlin + Jetpack Compose.
 
-**Preview.** What it does today:
+**Preview**, for Android 10 and up. What it does today:
 
 - New project → pick a video; **+** at the end of the main track adds more, or music.
 - The playhead stays in the middle: drag the tracks to scrub, pinch to zoom, tap to select,
@@ -25,4 +25,5 @@ adb install apps/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 The first build compiles FFmpeg for each ABI (`crates/media/setup/setup.ts --target android-…`).
-Releases ship a debug-signed APK until there is a release key.
+Releases ship a debug-signed APK until there is a release key. That key changes with every release
+build, so uninstall the app (which deletes its projects) before installing another release.
