@@ -185,11 +185,35 @@ pub fn paste(canvas: &mut [u8], width: u32, height: u32, frame: &VideoFrame, tar
     let row = width as usize * 4;
     let pixel = |x: usize, y: usize| {
         let at = (y * sw + x) * 4;
-        [0, 1, 2, 3].map(|c| frame.bgra[at + c] as f32)
+        u32::from_le_bytes([frame.bgra[at], frame.bgra[at + 1], frame.bgra[at + 2], frame.bgra[at + 3]])
     };
+    // Upright at its own size, on whole pixels: no sampling needed.
+    let start = (cx - sw as f32 / 2.0, cy - sh as f32 / 2.0);
+    let exact = look.rotation == 0.0
+        && (step_x.abs() - 1.0).abs() < 1e-6
+        && (step_y.abs() - 1.0).abs() < 1e-6
+        && start.0.fract() == 0.0
+        && start.1.fract() == 0.0;
     for_rows(&mut canvas[lines.start * row..lines.end * row], row, |line, out| {
-        let dy = (lines.start + line) as f32 + 0.5 - cy;
-        for x in columns.clone() {
+        let y = lines.start + line;
+        let out = out[columns.start * 4..columns.end * 4].chunks_exact_mut(4);
+        if exact {
+            let from = y as i64 - start.1 as i64;
+            if from < 0 || from >= sh as i64 {
+                return;
+            }
+            let from = if look.flip_v { sh - 1 - from as usize } else { from as usize };
+            for (x, out) in columns.clone().zip(out) {
+                let at = x as i64 - start.0 as i64;
+                if at >= 0 && at < sw as i64 {
+                    let at = if look.flip_h { sw - 1 - at as usize } else { at as usize };
+                    lay_over(out, pixel(at, from), alpha);
+                }
+            }
+            return;
+        }
+        let dy = y as f32 + 0.5 - cy;
+        for (x, out) in columns.clone().zip(out) {
             let dx = x as f32 + 0.5 - cx;
             // Back from the canvas to the picture.
             let u = (dx * cos + dy * sin) * step_x + sw as f32 / 2.0;
@@ -197,25 +221,45 @@ pub fn paste(canvas: &mut [u8], width: u32, height: u32, frame: &VideoFrame, tar
             if u < 0.0 || v < 0.0 || u >= sw as f32 || v >= sh as f32 {
                 continue;
             }
-            let fx = (u - 0.5).clamp(0.0, (sw - 1) as f32);
-            let fy = (v - 0.5).clamp(0.0, (sh - 1) as f32);
-            let (x0, y0) = (fx as usize, fy as usize);
+            // In 256ths of a pixel, measured between pixel centers.
+            let fx = ((u - 0.5).max(0.0) * 256.0 + 0.5) as usize;
+            let fy = ((v - 0.5).max(0.0) * 256.0 + 0.5) as usize;
+            let (x0, y0) = ((fx >> 8).min(sw - 1), (fy >> 8).min(sh - 1));
             let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
-            let (wx, wy) = (fx - x0 as f32, fy - y0 as f32);
-            let [a, b, c, d] = [pixel(x0, y0), pixel(x1, y0), pixel(x0, y1), pixel(x1, y1)];
-            let value = |i: usize| {
-                let top = a[i] + (b[i] - a[i]) * wx;
-                let bottom = c[i] + (d[i] - c[i]) * wx;
-                (top + (bottom - top) * wy + 0.5) as u32
-            };
-            let left = 255 - ((value(3) * alpha) >> 8).min(255);
-            let out = &mut out[x * 4..x * 4 + 4];
-            for (i, under) in out.iter_mut().take(3).enumerate() {
-                *under = (((value(i) * alpha) >> 8) + (*under as u32 * left + 127) / 255).min(255) as u8;
-            }
-            out[3] = 255;
+            let (wx, wy) = ((fx & 255) as u32, (fy & 255) as u32);
+            let top = lerp(pixel(x0, y0), pixel(x1, y0), wx);
+            let bottom = lerp(pixel(x0, y1), pixel(x1, y1), wx);
+            lay_over(out, lerp(top, bottom, wy), alpha);
         }
     });
+}
+
+/// `a` to `b` by `weight` 256ths, on all four channels at once.
+#[inline(always)]
+fn lerp(a: u32, b: u32, weight: u32) -> u32 {
+    const EVEN: u32 = 0x00FF_00FF;
+    let mix = |a: u32, b: u32| ((a * (256 - weight) + b * weight + 0x0080_0080) >> 8) & EVEN;
+    mix(a & EVEN, b & EVEN) | (mix((a >> 8) & EVEN, (b >> 8) & EVEN) << 8)
+}
+
+/// One premultiplied BGRA pixel over an opaque one, at `alpha` 256ths.
+#[inline(always)]
+fn lay_over(under: &mut [u8], pixel: u32, alpha: u32) {
+    let pixel = if alpha == 256 { pixel } else { lerp(0, pixel, alpha) };
+    let covered = pixel >> 24;
+    if covered == 0 {
+        return;
+    }
+    let over = pixel.to_le_bytes();
+    if covered == 255 {
+        under[..4].copy_from_slice(&over);
+        return;
+    }
+    let left = 255 - covered;
+    for (under, over) in under.iter_mut().zip(over).take(3) {
+        *under = (over as u32 + (*under as u32 * left + 127) / 255).min(255) as u8;
+    }
+    under[3] = 255;
 }
 
 /// `a` giving way to `b` at `progress` (0 → 1).
