@@ -11,6 +11,8 @@ path = "src/lib.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+# Photos used as clips: this FFmpeg build has no zlib, so no PNG.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 # Built against the FFmpeg that `setup/setup.ts` puts in `.cache/media/`;
 # point FFMPEG_DIR at it. That build has no avdevice or avfilter.
 ffmpeg-next = { version = "8.1", default-features = false, features = [
@@ -19,3 +21,8 @@ ffmpeg-next = { version = "8.1", default-features = false, features = [
   "software-scaling",
   "software-resampling",
 ] }
+
+# Linux has no system H.264 encoder to rely on: Cisco's OpenH264 binary,
+# loaded at run time from where the app downloaded it.
+[target.'cfg(target_os = "linux")'.dependencies]
+openh264 = { version = "0.9.10", default-features = false, features = ["libloading"] }

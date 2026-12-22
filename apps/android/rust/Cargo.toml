@@ -1,0 +1,17 @@
+[package]
+name = "opencut-android"
+description = "The OpenCut engine for the Android app, over JNI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "opencut"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+editor = { package = "opencut-editor", path = "../../../crates/editor" }
+media = { package = "opencut-media", path = "../../../crates/media" }
+flume = "0.11"
+jni = "0.21"
+serde_json = "1"

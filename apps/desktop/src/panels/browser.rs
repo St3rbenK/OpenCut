@@ -50,11 +50,16 @@ impl Browser {
             multiple: false,
             prompt: Some("Locate".into()),
         });
+        let generation = self.project.read(cx).generation();
         let project = self.project.clone();
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
                 if let Some(path) = paths.into_iter().next() {
-                    let _ = project.update(cx, |project, cx| project.relink(media, path, cx));
+                    let _ = project.update(cx, |project, cx| {
+                        if project.generation() == generation {
+                            project.relink(media, path, cx)
+                        }
+                    });
                 }
             }
         })
@@ -68,12 +73,20 @@ impl Browser {
             multiple: true,
             prompt: Some("Import".into()),
         });
+        let generation = self.project.read(cx).generation();
         let project = self.project.clone();
         cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let _ = project.update(cx, |project, cx| project.import_to(paths, target, cx));
+            let paths = paths.await;
+            let _ = project.update(cx, |project, cx| match paths {
+                _ if project.generation() != generation => {}
+                Ok(Ok(Some(paths))) => project.import_to(paths, target, cx),
+                Ok(Err(error)) => {
+                    project.status =
+                        Some(format!("No file dialog here ({error}): drop files on the window instead").into());
+                    cx.notify();
+                }
+                _ => {}
+            });
         })
         .detach();
     }
@@ -85,6 +98,7 @@ impl Browser {
             multiple: false,
             prompt: Some("Import".into()),
         });
+        let generation = self.project.read(cx).generation();
         let project = self.project.clone();
         cx.spawn(async move |_, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
@@ -94,6 +108,9 @@ impl Browser {
                 return;
             };
             let _ = project.update(cx, |project, cx| {
+                if project.generation() != generation {
+                    return;
+                }
                 project.status = Some(match std::fs::read_to_string(&path) {
                     Ok(contents) => {
                         let cues = srt::parse(&contents);
@@ -121,12 +138,15 @@ impl Browser {
             let Ok(Ok(Some(path))) = path.await else {
                 return;
             };
-            let status = match std::fs::write(&path, contents) {
-                Ok(()) => format!("Saved {}", path.display()),
-                Err(error) => format!("Could not save file: {error}"),
-            };
             let _ = project.update(cx, |project, cx| {
-                project.status = Some(status.into());
+                project.status = Some(if project.uses_file(&path) {
+                    crate::project::FILE_IN_USE.into()
+                } else {
+                    match std::fs::write(&path, contents) {
+                        Ok(()) => format!("Saved {}", path.display()).into(),
+                        Err(error) => format!("Could not save file: {error}").into(),
+                    }
+                });
                 cx.notify();
             });
         })
@@ -381,6 +401,7 @@ impl Browser {
         let items = project.video.media().iter().map(|asset| {
             let thumbnail = project.thumbnails.get(&asset.id).cloned();
             let details = match asset.info.video {
+                Some(video) if asset.info.still => format!("Photo · {}×{}", video.width, video.height),
                 Some(video) => format!(
                     "{} · {}×{}",
                     format_duration(asset.info.duration),
@@ -511,7 +532,8 @@ impl Browser {
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
                                 .child(
-                                    "Import videos (mp4, mov, mkv, webm…): they go to the end of \
+                                    "Import videos (mp4, mov, mkv, webm…) and photos (png, jpg, \
+                                     webp), or drop them on the window: they go to the end of \
                                      the main track. Music and other sound go to an audio track \
                                      at the playhead. Use + Overlay to lay a video over the main one.",
                                 ),

@@ -27,10 +27,24 @@ import { join, resolve } from "node:path";
 import manifest from "./ffmpeg.json";
 
 type Download = { url: string; sha256: string };
-type Platform = { os: "windows" | "macos" | "linux"; arch: "x86_64" | "aarch64" };
+type Platform = { os: "windows" | "macos" | "linux" | "android"; arch: "x86_64" | "aarch64" };
 
 const root = resolve(import.meta.dir, "../../..");
 const cache = join(root, ".cache", "media");
+
+/// The Android NDK: ANDROID_NDK_HOME / ANDROID_NDK_ROOT, or the newest one
+/// in the SDK.
+function androidNdk(): string {
+  const configured = process.env.ANDROID_NDK_HOME ?? process.env.ANDROID_NDK_ROOT;
+  if (configured) return configured;
+  const sdk =
+    process.env.ANDROID_HOME ??
+    process.env.ANDROID_SDK_ROOT ??
+    join(process.env.HOME ?? "", process.platform === "darwin" ? "Library/Android/sdk" : "Android/Sdk");
+  const versions = existsSync(join(sdk, "ndk")) ? readdirSync(join(sdk, "ndk")).sort() : [];
+  if (versions.length === 0) throw new Error("Android NDK not found: set ANDROID_NDK_HOME");
+  return join(sdk, "ndk", versions[versions.length - 1]);
+}
 
 function hostPlatform(): Platform {
   const os = ({ win32: "windows", darwin: "macos", linux: "linux" } as const)[process.platform as string];
@@ -41,7 +55,7 @@ function hostPlatform(): Platform {
 
 function parsePlatform(key: string): Platform {
   const [os, arch] = key.split("-");
-  if (!["windows", "macos", "linux"].includes(os) || !["x86_64", "aarch64"].includes(arch)) {
+  if (!["windows", "macos", "linux", "android"].includes(os) || !["x86_64", "aarch64"].includes(arch)) {
     throw new Error(`unknown platform ${key}: expected e.g. linux-x86_64`);
   }
   return { os, arch } as Platform;
@@ -128,6 +142,33 @@ function configureFlags(target: Platform, host: Platform): string[] {
       // The system's hardware codecs (h264_videotoolbox), for exporting.
       flags.push("--enable-videotoolbox", "--enable-audiotoolbox");
       if (cross) flags.push("--enable-cross-compile", "--target-os=darwin", `--arch=${target.arch}`);
+      break;
+    }
+    case "android": {
+      // Cross-compiled with the NDK's clang, for Android 7.0 (API 24) and up.
+      const ndk = androidNdk();
+      const hostTag = { darwin: "darwin-x86_64", linux: "linux-x86_64", win32: "windows-x86_64" }[
+        process.platform as string
+      ];
+      if (!hostTag) throw new Error(`no NDK toolchain for ${process.platform}`);
+      const bin = join(ndk, "toolchains", "llvm", "prebuilt", hostTag, "bin");
+      const triple = `${target.arch}-linux-android`;
+      flags.push(
+        "--target-os=android",
+        `--arch=${target.arch}`,
+        "--enable-cross-compile",
+        `--cc=${join(bin, `${triple}24-clang`)}`,
+        `--cxx=${join(bin, `${triple}24-clang++`)}`,
+        `--ar=${join(bin, "llvm-ar")}`,
+        `--nm=${join(bin, "llvm-nm")}`,
+        `--ranlib=${join(bin, "llvm-ranlib")}`,
+        `--strip=${join(bin, "llvm-strip")}`,
+        `--sysroot=${join(bin, "..", "sysroot")}`,
+        "--enable-pic",
+        // The phone's hardware codecs (h264_mediacodec), for exporting.
+        "--enable-jni",
+        "--enable-mediacodec",
+      );
       break;
     }
     case "linux":

@@ -11,25 +11,55 @@ const FONT_FILES: [&[&str]; 4] = [
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         "/Library/Fonts/Arial.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
     ],
     &[
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         "/Library/Fonts/Arial Bold.ttf",
         "C:\\Windows\\Fonts\\arialbd.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/TTF/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/system/fonts/Roboto-Bold.ttf",
     ],
     &[
         "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
         "/Library/Fonts/Arial Italic.ttf",
         "C:\\Windows\\Fonts\\ariali.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Italic.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Italic.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Italic.ttf",
+        "/usr/share/fonts/TTF/LiberationSans-Italic.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
     ],
     &[
         "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
         "/Library/Fonts/Arial Bold Italic.ttf",
         "C:\\Windows\\Fonts\\arialbi.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-BoldItalic.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-BoldItalic.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-BoldItalic.ttf",
+        "/usr/share/fonts/TTF/LiberationSans-BoldItalic.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-BoldOblique.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf",
     ],
 ];
 
@@ -41,7 +71,7 @@ const BOX_PADDING_Y: f32 = 2.;
 const GAP: f32 = 4.;
 const BACKGROUND_ALPHA: f32 = 0.7;
 
-pub(crate) struct CaptionPainter {
+pub struct CaptionPainter {
     /// Regular, bold, italic, bold italic; any may be missing.
     faces: [Option<FontVec>; 4],
 }
@@ -61,7 +91,7 @@ struct Block<'a> {
 }
 
 impl CaptionPainter {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let faces = FONT_FILES.map(|candidates| {
             candidates.iter().find_map(|path| {
                 let data = std::fs::read(path).ok()?;
@@ -72,12 +102,12 @@ impl CaptionPainter {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_font(&self) -> bool {
+    pub fn has_font(&self) -> bool {
         self.faces[0].is_some()
     }
 
     /// Draws `captions` onto a BGRA frame.
-    pub(crate) fn draw<'a>(
+    pub fn draw<'a>(
         &self,
         bgra: &mut [u8],
         width: u32,

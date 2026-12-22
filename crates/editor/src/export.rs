@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use media::{EncodeSettings, Encoder};
 
-use crate::audio::TrackAudio;
+use crate::mixer::TrackAudio;
 use crate::caption_render::CaptionPainter;
 use crate::captions::CaptionTrack;
 use crate::render::Decoders;
@@ -19,7 +19,7 @@ const AUDIO_BIT_RATE: f64 = 192_000.0;
 
 /// Output height (or width, for portrait) of an export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Resolution {
+pub enum Resolution {
     /// The project's own frame size.
     Source,
     P720,
@@ -29,9 +29,9 @@ pub(crate) enum Resolution {
 }
 
 impl Resolution {
-    pub(crate) const ALL: [Self; 5] = [Self::P720, Self::P1080, Self::P1440, Self::P2160, Self::Source];
+    pub const ALL: [Self; 5] = [Self::P720, Self::P1080, Self::P1440, Self::P2160, Self::Source];
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Source => "Same as video",
             Self::P720 => "720p",
@@ -53,16 +53,16 @@ impl Resolution {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExportQuality {
+pub enum ExportQuality {
     Smaller,
     Recommended,
     Higher,
 }
 
 impl ExportQuality {
-    pub(crate) const ALL: [Self; 3] = [Self::Smaller, Self::Recommended, Self::Higher];
+    pub const ALL: [Self; 3] = [Self::Smaller, Self::Recommended, Self::Higher];
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Smaller => "Smaller file",
             Self::Recommended => "Recommended",
@@ -80,10 +80,10 @@ impl ExportQuality {
 }
 
 /// Frame rates offered; `None` keeps the video's own.
-pub(crate) const FRAME_RATES: [Option<u32>; 6] = [None, Some(24), Some(25), Some(30), Some(50), Some(60)];
+pub const FRAME_RATES: [Option<u32>; 6] = [None, Some(24), Some(25), Some(30), Some(50), Some(60)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExportOptions {
+pub struct ExportOptions {
     pub resolution: Resolution,
     pub frame_rate: Option<u32>,
     pub quality: ExportQuality,
@@ -100,7 +100,7 @@ impl Default for ExportOptions {
 }
 
 /// The encoder settings for exporting `video` with `options`.
-pub(crate) fn encode_settings(video: &VideoTrack, options: ExportOptions) -> EncodeSettings {
+pub fn encode_settings(video: &VideoTrack, options: ExportOptions) -> EncodeSettings {
     let (base_width, base_height) = video.output_size();
     let (width, height) = match options.resolution.short_side() {
         Some(short) => {
@@ -124,7 +124,7 @@ pub(crate) fn encode_settings(video: &VideoTrack, options: ExportOptions) -> Enc
 }
 
 /// About how big the file will be, in bytes.
-pub(crate) fn estimated_size(settings: &EncodeSettings, duration: f64) -> f64 {
+pub fn estimated_size(settings: &EncodeSettings, duration: f64) -> f64 {
     let video = settings.width as f64
         * settings.height as f64
         * settings.frame_rate as f64
@@ -132,14 +132,14 @@ pub(crate) fn estimated_size(settings: &EncodeSettings, duration: f64) -> f64 {
     (video + AUDIO_BIT_RATE) * duration / 8.0
 }
 
-pub(crate) enum ExportEvent {
+pub enum ExportEvent {
     Progress(f32),
     Done { encoder: &'static str },
     Failed(String),
 }
 
 /// A snapshot of the project to render.
-pub(crate) struct ExportJob {
+pub struct ExportJob {
     pub video: VideoTrack,
     pub captions: CaptionTrack,
     pub texts: CaptionTrack,
@@ -147,7 +147,7 @@ pub(crate) struct ExportJob {
     pub options: ExportOptions,
 }
 
-pub(crate) fn spawn(
+pub fn spawn(
     job: ExportJob,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
@@ -179,6 +179,11 @@ fn run(
         return Err("The timeline is empty".into());
     }
     let settings = encode_settings(&job.video, job.options);
+    // Not fatal: without the codec the export falls back to MPEG-4.
+    #[cfg(all(target_os = "linux", not(test)))]
+    if let Err(error) = crate::openh264::prepare() {
+        eprintln!("{error}");
+    }
     let mut encoder =
         Encoder::create(path, settings).map_err(|error| format!("Could not start the file: {error}"))?;
     let (width, height) = encoder.size();
@@ -245,7 +250,7 @@ mod tests {
 
     fn fixture() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/media/tests/fixtures/rgb-3s.mp4")
+            .join("../media/tests/fixtures/rgb-3s.mp4")
     }
 
     /// Cuts the green second out of the fixture, adds a caption, exports,
@@ -555,6 +560,109 @@ mod tests {
         let steady = peak(0.3, 0.7);
         assert!(steady > 0.05, "the tone plays at 2×: {steady}");
         assert!(peak(1.42, 1.48) < steady * 0.2, "faded out at the end");
+        let _ = std::fs::remove_file(out);
+    }
+
+    /// A tilted, half-size blue main clip, a see-through photo over it,
+    /// and a freeze frame after it.
+    #[test]
+    fn exports_looks_photos_and_freeze_frames() {
+        use crate::look::{ColorAdjust, Look};
+        use crate::video_track::LaneKind;
+
+        let dir = std::env::temp_dir();
+        let photo = dir.join(format!("opencut-photo-{}.png", std::process::id()));
+        // Left half opaque green, right half transparent.
+        image::RgbaImage::from_fn(80, 80, |x, _| {
+            image::Rgba(if x < 40 { [0, 255, 0, 255] } else { [255, 255, 255, 0] })
+        })
+        .save(&photo)
+        .unwrap();
+
+        let path = fixture();
+        let info = media::probe(&path).unwrap();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path, info);
+        let main = video.append(id).unwrap();
+        video.trim(main, crate::captions::Edge::Start, 2.0);
+        video.set_look(main, Look { zoom: 0.5, rotation: 90.0, ..Look::default() });
+        let frozen = video.freeze_at(0.9, 1.0).unwrap();
+        video.set_look(frozen, Look { color: ColorAdjust { saturation: -1.0, ..Default::default() }, ..Look::default() });
+        let info = media::probe(&photo).unwrap();
+        assert!(info.still && !info.has_audio);
+        let photo_id = video.add_media(photo.clone(), info);
+        let over = video.add_to_lane(LaneKind::Video, photo_id, 0.0).unwrap();
+        video.trim_lane_clip(over, crate::captions::Edge::End, -4.5);
+        video.set_overlay_layout(over, 0.5, (0.0, 0.0));
+
+        let out = dir.join(format!("opencut-looks-{}.mp4", std::process::id()));
+        let job = ExportJob {
+            duration: video.duration(),
+            video,
+            captions: CaptionTrack::default(),
+            texts: CaptionTrack::default(),
+            options: ExportOptions { resolution: Resolution::Source, ..ExportOptions::default() },
+        };
+        let events = spawn(job, out.clone(), Arc::new(AtomicBool::new(false)));
+        loop {
+            match events.recv().unwrap() {
+                ExportEvent::Done { .. } => break,
+                ExportEvent::Failed(error) => panic!("{error}"),
+                ExportEvent::Progress(_) => {}
+            }
+        }
+        let mut decoder = media::VideoDecoder::open(&out, 160, 90).unwrap();
+        let mut pixel = |time: f64, x: u32, y: u32| {
+            let frame = decoder.frame_at(time).unwrap().unwrap();
+            let i = ((y * frame.width + x) * 4) as usize;
+            (frame.bgra[i + 2], frame.bgra[i + 1], frame.bgra[i])
+        };
+        // 45 wide and 80 tall once turned: blue in the middle, black beside.
+        let (r, g, b) = pixel(0.3, 80, 45);
+        assert!(b > 150 && r < 80 && g < 80, "middle: {r} {g} {b}");
+        let (r, g, b) = pixel(0.3, 120, 45);
+        assert!(r < 40 && g < 40 && b < 40, "beside: {r} {g} {b}");
+        // The photo fits the 90-high frame, at half: 45x45 in the corner.
+        let (r, g, b) = pixel(0.3, 8, 20);
+        assert!(g > 150 && r < 80 && b < 80, "photo: {r} {g} {b}");
+        let (r, g, b) = pixel(0.3, 38, 20);
+        assert!(r < 40 && g < 40 && b < 40, "see-through half: {r} {g} {b}");
+        // The freeze frame, in gray, filling the frame.
+        let (r, g, b) = pixel(1.4, 80, 45);
+        assert!(r.abs_diff(b) < 12 && g.abs_diff(b) < 12 && b > 10, "gray: {r} {g} {b}");
+        let _ = std::fs::remove_file(out);
+        let _ = std::fs::remove_file(photo);
+    }
+
+    /// Downloads Cisco's codec, so it only runs when asked for:
+    /// `cargo test -p opencut-editor openh264 -- --ignored`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs the network"]
+    fn openh264_encodes_h264() {
+        crate::openh264::prepare().unwrap();
+        let out = std::env::temp_dir().join(format!("opencut-h264-{}.mp4", std::process::id()));
+        let settings = EncodeSettings {
+            width: 320,
+            height: 180,
+            frame_rate: 30,
+            sample_rate: SAMPLE_RATE,
+            bits_per_pixel: 0.2,
+        };
+        let mut encoder = Encoder::create(&out, settings).unwrap();
+        assert_eq!(encoder.video_encoder_name(), "openh264");
+        for index in 0..90u32 {
+            let red = if index < 45 { 220 } else { 20 };
+            encoder.write_video(&[20u8, 20, red, 255].repeat(320 * 180)).unwrap();
+            encoder.write_audio(&vec![0.0; 3200]).unwrap();
+        }
+        encoder.finish().unwrap();
+        let info = media::probe(&out).unwrap();
+        assert!((info.duration - 3.0).abs() < 0.1, "{}", info.duration);
+        let mut decoder = media::VideoDecoder::open(&out, 320, 180).unwrap();
+        let mut red = |time| decoder.frame_at(time).unwrap().unwrap().bgra[2];
+        // Backwards too: seeking needs the keyframes marked.
+        assert!(red(0.5) > 180 && red(2.5) < 60 && red(1.0) > 180);
         let _ = std::fs::remove_file(out);
     }
 }

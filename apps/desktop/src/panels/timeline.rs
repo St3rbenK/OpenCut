@@ -13,7 +13,7 @@ use crate::components::{Button, ButtonSize, ButtonVariant};
 use crate::panels::on_project;
 use crate::project::{Project, TextTrack};
 use crate::theme::ActiveTheme;
-use crate::video_track::{ClipId, LaneKind};
+use crate::video_track::{ClipId, LaneKind, VideoTrack};
 
 const LABEL_WIDTH: f32 = 64.;
 const RULER_HEIGHT: f32 = 22.;
@@ -131,10 +131,27 @@ struct Drag {
     /// the mouse don't rescale the view.
     span: f64,
     /// What the dragged thing measured when the drag began: a start time,
-    /// a clip's media start, or a clip's length.
+    /// or see `trimmed`.
     start_value: f64,
     /// Seconds the mouse has moved.
     moved: f64,
+}
+
+/// What a clip's dragged edge measures, in timeline seconds: it changes by
+/// just as much as a trim moves the edge. A main-track clip always starts
+/// where the one before ends, so there its start shows only in the length.
+fn trimmed(video: &VideoTrack, kind: DragKind) -> Option<f64> {
+    match kind {
+        DragKind::TrimClip(id, edge) => {
+            let duration = video.placed().find(|placed| placed.clip.id == id)?.clip.duration;
+            Some(if edge == Edge::Start { -duration } else { duration })
+        }
+        DragKind::TrimLaneClip(id, edge) => {
+            let (_, clip) = video.lane_clip(id)?;
+            Some(if edge == Edge::Start { clip.start } else { clip.duration })
+        }
+        _ => None,
+    }
 }
 
 /// The tracks laid out over time, CapCut style: drag on the ruler to move
@@ -203,14 +220,7 @@ impl Timeline {
                 .placed()
                 .find(|placed| placed.clip.id == id)
                 .map_or(0.0, |placed| placed.start),
-            DragKind::TrimClip(id, edge) => project
-                .video
-                .placed()
-                .find(|placed| placed.clip.id == id)
-                .map_or(0.0, |placed| match edge {
-                    Edge::Start => placed.clip.source_start,
-                    Edge::End => placed.clip.duration,
-                }),
+            DragKind::TrimClip(..) | DragKind::TrimLaneClip(..) => trimmed(&project.video, kind).unwrap_or(0.0),
             DragKind::MoveItems(track) => project
                 .track(track)
                 .selected_captions()
@@ -223,12 +233,6 @@ impl Timeline {
                 })
             }
             DragKind::MoveLaneClip(id) => project.video.lane_clip(id).map_or(0.0, |(_, clip)| clip.start),
-            DragKind::TrimLaneClip(id, edge) => {
-                project.video.lane_clip(id).map_or(0.0, |(_, clip)| match edge {
-                    Edge::Start => clip.start,
-                    Edge::End => clip.duration,
-                })
-            }
         };
         let span = self.span(project);
         self.drag = Some(Drag {
@@ -276,15 +280,7 @@ impl Timeline {
             DragKind::Playhead => project.seek(time, cx),
             DragKind::MoveClip(_) => cx.notify(),
             DragKind::TrimClip(id, edge) => {
-                let current = project
-                    .video
-                    .placed()
-                    .find(|placed| placed.clip.id == id)
-                    .map(|placed| match edge {
-                        Edge::Start => placed.clip.source_start,
-                        Edge::End => placed.clip.duration,
-                    });
-                if let Some(current) = current {
+                if let Some(current) = trimmed(&project.video, drag.kind) {
                     project.trim_clip(id, edge, target - current, cx);
                 }
             }
@@ -309,11 +305,7 @@ impl Timeline {
             }
             DragKind::MoveLaneClip(id) => project.move_lane_clip(id, target, cx),
             DragKind::TrimLaneClip(id, edge) => {
-                let current = project.video.lane_clip(id).map(|(_, clip)| match edge {
-                    Edge::Start => clip.start,
-                    Edge::End => clip.duration,
-                });
-                if let Some(current) = current {
+                if let Some(current) = trimmed(&project.video, drag.kind) {
                     project.trim_lane_clip(id, edge, target - current, cx);
                 }
             }
@@ -640,7 +632,7 @@ impl Timeline {
                 let handles = is_selected.then(|| {
                     self.handles(
                         ("lane-clip-handle", id),
-                        gpui::white().opacity(0.9),
+                        colors.foreground.opacity(0.9),
                         move |edge| DragKind::TrimLaneClip(id, edge),
                         cx,
                     )
@@ -667,7 +659,7 @@ impl Timeline {
                     .whitespace_nowrap()
                     .cursor(CursorStyle::OpenHand)
                     .bg(color.opacity(if muted { 0.2 } else { 0.5 }))
-                    .border_color(if is_selected { gpui::white() } else { color.opacity(0.8) })
+                    .border_color(if is_selected { colors.foreground } else { color.opacity(0.8) })
                     .when_some(peaks.filter(|_| kind == LaneKind::Audio), |this, peaks| {
                         this.child(waveform(peaks, source_start, duration * speed, gpui::white().opacity(0.35)))
                     })
@@ -747,12 +739,14 @@ impl Timeline {
                 name: project
                     .video
                     .asset(placed.clip.media)
-                    .map(|asset| asset.name.clone())
+                    .map(|asset| {
+                        if placed.clip.frozen { format!("❄ {}", asset.name) } else { asset.name.clone() }
+                    })
                     .unwrap_or_default(),
                 thumbnail: project.thumbnails.get(&placed.clip.media).cloned(),
                 has_transition: project.video.transition_after(placed.clip.id).is_some(),
                 source_start: placed.clip.source_start,
-                peaks: (placed.clip.volume > 0.0)
+                peaks: (placed.clip.volume > 0.0 && !placed.clip.frozen)
                     .then(|| project.waveforms.get(&placed.clip.media).cloned())
                     .flatten(),
                 speed: placed.clip.speed,
@@ -774,7 +768,7 @@ impl Timeline {
             let handles = (selected && !dragging).then(|| {
                 self.handles(
                     ("clip-handle", id),
-                    gpui::white().opacity(0.9),
+                    colors.foreground.opacity(0.9),
                     move |edge| DragKind::TrimClip(id, edge),
                     cx,
                 )
@@ -798,7 +792,7 @@ impl Timeline {
                     .cursor(CursorStyle::OpenHand)
                     .bg(colors.chart_1.opacity(0.5))
                     .border_color(if selected {
-                        gpui::white()
+                        colors.foreground
                     } else {
                         colors.chart_1.opacity(0.8)
                     })
@@ -869,7 +863,7 @@ impl Timeline {
                             if active {
                                 this.bg(colors.primary)
                                     .text_color(colors.primary_foreground)
-                                    .border_color(gpui::white())
+                                    .border_color(colors.foreground)
                             } else if clip.has_transition {
                                 this.bg(colors.chart_3)
                                     .text_color(gpui::white())
@@ -936,6 +930,8 @@ impl Render for Timeline {
         let playhead = project.playhead;
         let playing = project.is_playing();
         let exporting = project.export_progress();
+        let exported = project.exported.clone();
+        let detachable = project.video.selected().is_some_and(|clip| project.video.can_detach_audio(clip));
         let (can_undo, can_redo) = (project.can_undo(), project.can_redo());
         let fraction = move |time: f64| relative((time / span) as f32);
 
@@ -1070,6 +1066,25 @@ impl Render for Timeline {
                             })),
                     )
                     .child(
+                        Button::new("duplicate", "Duplicate")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .on_click(on_project(&self.project, |project, cx| project.duplicate(cx))),
+                    )
+                    .child(
+                        Button::new("freeze", "Freeze (F)")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .on_click(on_project(&self.project, |project, cx| project.freeze_frame(cx))),
+                    )
+                    .child(
+                        Button::new("detach-audio", "Detach audio")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .disabled(!detachable)
+                            .on_click(on_project(&self.project, |project, cx| project.detach_audio(cx))),
+                    )
+                    .child(
                         Button::new("delete", "Delete")
                             .size(ButtonSize::Small)
                             .variant(ButtonVariant::Outline)
@@ -1112,6 +1127,14 @@ impl Render for Timeline {
                             .on_click(cx.listener(|this, _, _, cx| this.set_zoom(1.0, cx))),
                     )
                     .child(div().flex_1())
+                    .when_some(exported, |this, path| {
+                        this.child(
+                            Button::new("show-export", "Show file")
+                                .size(ButtonSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                    })
                     .map(|this| match exporting {
                         Some(fraction) => this
                             .child(
@@ -1270,5 +1293,96 @@ impl Render for Timeline {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drags an edge through `moves` (seconds from where it was grabbed)
+    /// and returns the clip's start, media start and length after each.
+    fn drag(video: &mut VideoTrack, kind: DragKind, moves: &[f64]) -> Vec<(f64, f64, f64)> {
+        let start_value = trimmed(video, kind).unwrap();
+        moves
+            .iter()
+            .map(|moved| {
+                let delta = start_value + moved - trimmed(video, kind).unwrap();
+                match kind {
+                    DragKind::TrimClip(id, edge) => {
+                        video.trim(id, edge, delta);
+                        let placed = video.placed().find(|placed| placed.clip.id == id).unwrap();
+                        (placed.start, placed.clip.source_start, placed.clip.duration)
+                    }
+                    DragKind::TrimLaneClip(id, edge) => {
+                        video.trim_lane_clip(id, edge, delta);
+                        let clip = video.lane_clip(id).unwrap().1;
+                        (clip.start, clip.source_start, clip.duration)
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .collect()
+    }
+
+    /// Wherever the mouse went before, an edge ends up where one trim from
+    /// the start of the drag would put it, also back from a limit.
+    #[test]
+    fn a_dragged_edge_follows_the_mouse() {
+        let moves = [0.1, 0.4, 1.0, 1.0, 100.0, 0.5, -0.3, -100.0, -100.0, -0.5, 0.0, 0.7];
+        let info = |still| media::MediaInfo {
+            duration: if still { 5.0 } else { 20.0 },
+            video: Some(media::VideoInfo { width: 160, height: 90, frame_rate: 30.0 }),
+            has_audio: !still,
+            still,
+        };
+        for (still, frozen, speed) in [
+            (true, false, 1.0),
+            (false, true, 1.0),
+            (false, false, 1.0),
+            (false, false, 0.5),
+            (false, false, 2.0),
+            (false, false, 4.0),
+        ] {
+            let mut video = VideoTrack::default();
+            let media = video.add_media("a".into(), info(still));
+            video.append(media);
+            let main = if frozen {
+                video.freeze_at(1.0, 2.0).unwrap()
+            } else {
+                video.append(media).unwrap()
+            };
+            let lane = video.add_to_lane(LaneKind::Video, media, 30.0).unwrap();
+            // Neighbours on the lane, for the drag to run into.
+            let lane_media = video.add_media("b".into(), info(true));
+            video.add_to_lane(LaneKind::Video, lane_media, 24.0).unwrap();
+            for clip in [main, lane] {
+                video.set_speed(clip, speed);
+            }
+            if !still && !frozen {
+                video.trim(main, Edge::Start, 1.0);
+            }
+            if !still {
+                video.trim_lane_clip(lane, Edge::Start, 1.0);
+            }
+            for edge in [Edge::Start, Edge::End] {
+                for kind in [DragKind::TrimClip(main, edge), DragKind::TrimLaneClip(lane, edge)] {
+                    let dragged = drag(&mut video.clone(), kind, &moves);
+                    for (moved, dragged) in moves.iter().zip(dragged) {
+                        let once = drag(&mut video.clone(), kind, &[*moved])[0];
+                        let off = (once.0 - dragged.0).abs() + (once.1 - dragged.1).abs() + (once.2 - dragged.2).abs();
+                        assert!(off < 1e-6, "{kind:?} still {still} frozen {frozen} {speed}x by {moved}: {dragged:?}, not {once:?}");
+                    }
+                    // Within its limits it moves by just what the mouse did.
+                    let mut moved = video.clone();
+                    let before = trimmed(&moved, kind).unwrap();
+                    drag(&mut moved, kind, &[0.05, -0.1, 0.1]);
+                    let change = trimmed(&moved, kind).unwrap() - before;
+                    let at_media_end = edge == Edge::End && !still && !(frozen && matches!(kind, DragKind::TrimClip(..)));
+                    let expected = if at_media_end { 0.0 } else { 0.1 };
+                    assert!((change - expected).abs() < 1e-6, "{kind:?} {speed}x moved {change}");
+                }
+            }
+        }
     }
 }

@@ -12,9 +12,10 @@ use crate::captions::CaptionTrack;
 use crate::history::EditState;
 use crate::video_track::{MediaId, VideoTrack};
 
-pub(crate) const EXTENSION: &str = "opencut";
+pub const EXTENSION: &str = "opencut";
 const FORMAT: &str = "opencut-project";
-const VERSION: u32 = 1;
+/// 2: looks, freeze frames, photos and more transitions.
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -31,8 +32,17 @@ struct ProjectFile {
     texts: CaptionTrack,
 }
 
+/// What says whether this build can read the rest.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Header {
+    format: String,
+    version: u32,
+    app_version: String,
+}
+
 /// A project read from disk.
-pub(crate) struct Loaded {
+pub struct Loaded {
     pub state: EditState,
     /// Media whose files weren't found.
     pub missing: Vec<MediaId>,
@@ -59,7 +69,7 @@ fn relative_to(target: &Path, base: &Path) -> Option<PathBuf> {
     Some(relative)
 }
 
-pub(crate) fn save(path: &Path, state: &EditState, original: Option<&Path>) -> Result<(), String> {
+pub fn save(path: &Path, state: &EditState, original: Option<&Path>) -> Result<(), String> {
     let folder = path.parent().unwrap_or(Path::new("."));
     let relative_paths = state
         .video
@@ -70,7 +80,7 @@ pub(crate) fn save(path: &Path, state: &EditState, original: Option<&Path>) -> R
     let file = ProjectFile {
         format: FORMAT.into(),
         version: VERSION,
-        app_version: crate::update::VERSION.into(),
+        app_version: crate::app_version().into(),
         original: original.map(Path::to_path_buf),
         relative_paths,
         video: state.video.clone(),
@@ -87,19 +97,20 @@ pub(crate) fn save(path: &Path, state: &EditState, original: Option<&Path>) -> R
     std::fs::rename(&partial, path).map_err(|error| format!("Could not save: {error}"))
 }
 
-pub(crate) fn load(path: &Path) -> Result<Loaded, String> {
+pub fn load(path: &Path) -> Result<Loaded, String> {
     let json = std::fs::read_to_string(path).map_err(|error| format!("Could not open: {error}"))?;
-    let file: ProjectFile =
-        serde_json::from_str(&json).map_err(|error| format!("Not an OpenCut project: {error}"))?;
-    if file.format != FORMAT {
+    let unreadable = |error| format!("Not an OpenCut project: {error}");
+    let header: Header = serde_json::from_str(&json).map_err(unreadable)?;
+    if header.format != FORMAT {
         return Err("Not an OpenCut project".into());
     }
-    if file.version > VERSION {
+    if header.version > VERSION {
         return Err(format!(
             "This project was made by a newer OpenCut ({}); update to open it",
-            file.app_version
+            header.app_version
         ));
     }
+    let file: ProjectFile = serde_json::from_str(&json).map_err(unreadable)?;
     let mut video = file.video;
     let folder = path.parent().unwrap_or(Path::new("."));
     // A file not at its old place may have moved along with the project.
@@ -142,7 +153,7 @@ mod tests {
 
     fn fixture() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/media/tests/fixtures/rgb-3s.mp4")
+            .join("../media/tests/fixtures/rgb-3s.mp4")
             .canonicalize()
             .unwrap()
     }
@@ -152,6 +163,7 @@ mod tests {
             duration: 3.0,
             video: Some(media::VideoInfo { width: 160, height: 90, frame_rate: 30.0 }),
             has_audio: true,
+            still: false,
         };
         let mut video = VideoTrack::default();
         let id = video.add_media(media.to_path_buf(), info);
@@ -222,6 +234,16 @@ mod tests {
         let path = dir.join("other.opencut");
         std::fs::write(&path, "{\"hello\": 1}").unwrap();
         assert!(load(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_newer_project_asks_for_an_update() {
+        let dir = temp("newer");
+        let path = dir.join("newer.opencut");
+        let json = r#"{"format": "opencut-project", "version": 99, "app_version": "9.0", "video": "changed"}"#;
+        std::fs::write(&path, json).unwrap();
+        assert!(load(&path).err().unwrap().contains("newer OpenCut (9.0)"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

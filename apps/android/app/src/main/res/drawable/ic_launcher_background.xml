@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The brand icon's pastel gradient. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient
+        android:angle="315"
+        android:startColor="#8EF2F0"
+        android:centerColor="#E9E3EA"
+        android:endColor="#F7C6DD" />
+</shape>

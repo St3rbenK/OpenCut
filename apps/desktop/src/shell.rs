@@ -12,7 +12,10 @@ use crate::theme::ActiveTheme;
 
 actions!(
     opencut,
-    [SelectAll, SplitClip, Undo, Redo, NewProject, OpenProject, SaveProject, SaveProjectAs]
+    [
+        SelectAll, SplitClip, Undo, Redo, NewProject, OpenProject, SaveProject, SaveProjectAs, Copy,
+        Cut, Paste, Duplicate, DetachAudio, ExportVideo
+    ]
 );
 
 const KEY_CONTEXT: &str = "Shell";
@@ -28,8 +31,39 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-o", OpenProject, Some(KEY_CONTEXT)),
         KeyBinding::new("secondary-s", SaveProject, Some(KEY_CONTEXT)),
         KeyBinding::new("secondary-shift-s", SaveProjectAs, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-c", Copy, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-x", Cut, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-v", Paste, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-d", Duplicate, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-shift-d", DetachAudio, Some(KEY_CONTEXT)),
+        KeyBinding::new("secondary-e", ExportVideo, Some(KEY_CONTEXT)),
     ]);
     crate::components::bind_text_input_keys(cx);
+}
+
+/// The keyboard shortcuts, as listed by the ? button.
+fn shortcuts() -> Vec<(String, &'static str)> {
+    let command = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+    let with = |key: &str| format!("{command}{key}");
+    vec![
+        ("Space".into(), "Play or pause"),
+        ("← →".into(), "Move 1 second (Shift: 0.1)"),
+        ("↑ ↓".into(), "Previous or next cut"),
+        ("Home End".into(), "Start or end"),
+        ("S".into(), "Split at the playhead"),
+        ("F".into(), "Freeze the picture"),
+        ("Backspace".into(), "Delete the selection"),
+        ("Esc".into(), "Select nothing"),
+        (with("C / X / V"), "Copy, cut, paste"),
+        (with("D"), "Duplicate"),
+        (with("Shift+D"), "Detach a video's audio"),
+        (with("Z"), "Undo"),
+        (with("Shift+Z"), "Redo"),
+        (with("A"), "Select all captions or texts"),
+        (with("S"), "Save the project"),
+        (with("O / N"), "Open or new project"),
+        (with("E"), "Export the video"),
+    ]
 }
 
 // Panels are entities created once in `new`, not via `cx.new` inline in
@@ -44,8 +78,18 @@ pub(crate) struct Shell {
     timeline: Entity<Timeline>,
     /// The recent projects menu is open.
     recent_open: bool,
+    /// The shortcuts list is open.
+    shortcuts_open: bool,
     /// The update banner was dismissed for this run.
     update_dismissed: bool,
+}
+
+/// Credit the H.264 codec's licence asks for, where it is Cisco's.
+fn codec_notice() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    return Some(editor::openh264::NOTICE);
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 fn is_project(path: &std::path::Path) -> bool {
@@ -84,7 +128,11 @@ impl Shell {
     ) -> Self {
         // Files passed on the command line (or by "Open with" on Windows):
         // a project opens; media are imported.
-        let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
+        let paths: Vec<PathBuf> = std::env::args_os()
+            .skip(1)
+            // The project remembers them, and may be opened from elsewhere.
+            .map(|path| std::path::absolute(&path).unwrap_or(path.into()))
+            .collect();
         let (projects, media): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|path| is_project(path));
         let project = cx.new(|cx| {
@@ -120,9 +168,7 @@ impl Shell {
         .detach();
 
         // Unsaved work from last time (a crash, or closed without saving).
-        if crate::paths::autosave_file().exists() && project.read(cx).file.is_none() {
-            cx.defer_in(window, |this: &mut Self, window, cx| this.offer_recovery(window, cx));
-        }
+        cx.defer_in(window, |this: &mut Self, window, cx| this.offer_recovery(window, cx));
 
         Self {
             browser: cx.new(|cx| Browser::new(project.clone(), cx)),
@@ -132,11 +178,15 @@ impl Shell {
             project,
             focus_handle,
             recent_open: false,
+            shortcuts_open: false,
             update_dismissed: false,
         }
     }
 
     fn offer_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(leftover) = self.project.read(cx).leftover_autosave() else {
+            return;
+        };
         let answer = window.prompt(
             PromptLevel::Info,
             "Recover unsaved changes?",
@@ -145,15 +195,16 @@ impl Shell {
             cx,
         );
         let project = self.project.clone();
-        cx.spawn(async move |_, cx| {
-            let recover = matches!(answer.await, Ok(0));
-            let _ = project.update(cx, |project, cx| {
-                if recover {
-                    project.recover_autosave(cx);
-                } else {
-                    let _ = std::fs::remove_file(crate::paths::autosave_file());
-                }
-            });
+        cx.spawn_in(window, async move |this, cx| match answer.await {
+            Ok(0) => {
+                let _ = project.update(cx, |project, cx| project.recover_autosave(leftover, cx));
+            }
+            // Then the one before it, if several sessions left theirs.
+            Ok(1) if std::fs::remove_file(leftover).is_ok() => {
+                let _ = this.update_in(cx, |this, window, cx| this.offer_recovery(window, cx));
+            }
+            // Closed without an answer: it is offered again next time.
+            _ => {}
         })
         .detach();
     }
@@ -181,16 +232,7 @@ impl Shell {
         let project = self.project.clone();
         cx.spawn(async move |_, cx| match answer.await {
             Ok(0) => {
-                let _ = project.update(cx, |project, cx| {
-                    // Saving to a known file is immediate; a new project
-                    // asks where first, so the next step waits for that.
-                    if project.file.is_some() {
-                        project.save(cx);
-                        then(project, cx);
-                    } else {
-                        project.save_as(cx);
-                    }
-                });
+                let _ = project.update(cx, |project, cx| project.save_then(then, cx));
             }
             Ok(1) => {
                 let _ = project.update(cx, then);
@@ -209,11 +251,20 @@ impl Shell {
                 prompt: Some("Open".into()),
             });
             cx.spawn(async move |project, cx| {
-                if let Ok(Ok(Some(paths))) = paths.await {
-                    if let Some(path) = paths.into_iter().next() {
-                        let _ = project.update(cx, |project, cx| project.open_file(path, cx));
+                let paths = paths.await;
+                let _ = project.update(cx, |project, cx| match paths {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            project.open_file(path, cx);
+                        }
                     }
-                }
+                    Ok(Err(error)) => {
+                        project.status =
+                            Some(format!("No file dialog here ({error}): drop the project on the window instead").into());
+                        cx.notify();
+                    }
+                    _ => {}
+                });
             })
             .detach();
         });
@@ -222,6 +273,67 @@ impl Shell {
     fn open_recent(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.recent_open = false;
         self.after_saving_changes(window, cx, move |project, cx| project.open_file(path, cx));
+    }
+
+    fn shortcuts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = *window.theme();
+        let colors = theme.colors;
+        let rows = shortcuts().into_iter().map(|(keys, action)| {
+            div()
+                .flex()
+                .justify_between()
+                .gap_4()
+                .text_sm()
+                .child(div().text_color(colors.muted_foreground).child(action))
+                .child(div().font_weight(FontWeight::MEDIUM).child(keys))
+        });
+        deferred(
+            div()
+                .id("shortcuts-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.45))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.shortcuts_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .w(px(400.))
+                        .p_5()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.popover)
+                        .text_color(colors.popover_foreground)
+                        .shadow_lg()
+                        .child(div().text_lg().font_weight(FontWeight::BOLD).child("Keyboard shortcuts"))
+                        .children(rows),
+                ),
+        )
+        .with_priority(2)
+        .into_any_element()
+    }
+
+    /// Files dropped on the window: a project opens, media are imported.
+    fn dropped(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = paths.iter().find(|path| is_project(path)) {
+            return self.open_recent(path.clone(), window, cx);
+        }
+        let paths = paths.to_vec();
+        if !paths.is_empty() {
+            self.with_project(cx, |project, cx| project.import(paths, cx));
+        }
     }
 
     /// The export window: resolution, frame rate and quality, with the
@@ -306,6 +418,9 @@ impl Shell {
                         (size / 1e6).max(1.0)
                     )),
             )
+            .children(self::codec_notice().map(|notice| {
+                div().text_xs().text_color(colors.muted_foreground).child(notice)
+            }))
             .child(
                 div()
                     .flex()
@@ -333,6 +448,7 @@ impl Shell {
                 .id("export-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -493,6 +609,15 @@ impl Shell {
                 )
             })
             .child(
+                Button::new("shortcuts", "?")
+                    .size(ButtonSize::IconSmall)
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shortcuts_open = true;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 div()
                     .ml_2()
                     .text_xs()
@@ -521,6 +646,7 @@ impl Render for Shell {
             .read(cx)
             .export_dialog
             .then(|| self.export_dialog(window, cx));
+        let shortcuts = self.shortcuts_open.then(|| self.shortcuts_dialog(window, cx));
 
         div()
             .key_context(KEY_CONTEXT)
@@ -556,6 +682,30 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &SplitClip, _, cx| {
                 this.with_project(cx, |project, cx| project.split_at_playhead(cx))
             }))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| {
+                this.with_project(cx, |project, cx| project.copy(cx))
+            }))
+            .on_action(cx.listener(|this, _: &Cut, _, cx| {
+                this.with_project(cx, |project, cx| project.cut(cx))
+            }))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| {
+                this.with_project(cx, |project, cx| project.paste(cx))
+            }))
+            .on_action(cx.listener(|this, _: &Duplicate, _, cx| {
+                this.with_project(cx, |project, cx| project.duplicate(cx))
+            }))
+            .on_action(cx.listener(|this, _: &DetachAudio, _, cx| {
+                this.with_project(cx, |project, cx| project.detach_audio(cx))
+            }))
+            .on_action(cx.listener(|this, _: &ExportVideo, _, cx| {
+                this.with_project(cx, |project, cx| {
+                    project.export_dialog = true;
+                    cx.notify();
+                })
+            }))
+            .on_drop(cx.listener(|this, dropped: &gpui::ExternalPaths, window, cx| {
+                this.dropped(dropped.paths(), window, cx)
+            }))
             // Single-key shortcuts only when no text field has the keyboard,
             // so typing never splits a clip or starts playback.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -579,6 +729,28 @@ impl Render for Shell {
                     }
                     "backspace" | "delete" => {
                         this.with_project(cx, |project, cx| project.delete_selected(cx));
+                        true
+                    }
+                    "f" => {
+                        this.with_project(cx, |project, cx| project.freeze_frame(cx));
+                        true
+                    }
+                    "up" | "down" => {
+                        let forward = keystroke.key == "down";
+                        this.with_project(cx, |project, cx| project.seek_cut(forward, cx));
+                        true
+                    }
+                    "home" => {
+                        this.with_project(cx, |project, cx| project.seek(0.0, cx));
+                        true
+                    }
+                    "end" => {
+                        this.with_project(cx, |project, cx| project.seek(project.duration(), cx));
+                        true
+                    }
+                    "escape" if this.shortcuts_open => {
+                        this.shortcuts_open = false;
+                        cx.notify();
                         true
                     }
                     "escape" => {
@@ -618,5 +790,6 @@ impl Render for Shell {
             )
             .child(self.timeline.clone())
             .when_some(export_dialog, |this, dialog| this.child(dialog))
+            .when_some(shortcuts, |this, dialog| this.child(dialog))
     }
 }
