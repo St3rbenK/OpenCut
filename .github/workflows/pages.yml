@@ -1,0 +1,49 @@
+name: Download page
+
+# Publishes site/ on GitHub Pages: when it changes, and after every desktop
+# release so its saved list of files is current.
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", ".github/workflows/pages.yml"]
+  workflow_run:
+    workflows: ["Desktop release"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Save the list of releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[]
+            | select((.draft | not) and (.tag_name | startswith("desktop-v")))
+            | {tag_name, html_url, published_at, assets: [.assets[] | {name, size, browser_download_url}]}]' \
+            > site/releases.json
+          jq -e 'length > 0' site/releases.json > /dev/null
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
