@@ -6,11 +6,35 @@ use gpui::{
 use crate::captions::{
     CAPTION_COLORS, CaptionId, CaptionPosition, SelectionStyle, Shared, StyleChange,
 };
-use crate::components::{Button, ButtonSize, ButtonVariant, Label, Separator, TextChanged, TextInput};
+use crate::components::{
+    Button, ButtonSize, ButtonVariant, Label, Separator, SliderDrag, SliderRange, TextChanged,
+    TextInput, slider,
+};
+use crate::look::{ChromaKey, ColorAdjust, FILTERS, KeyColor, Look, MIN_ZOOM};
 use crate::panels::format_duration;
 use crate::project::{Project, TextTrack};
 use crate::theme::ActiveTheme;
-use crate::video_track::{MAX_TRANSITION, Transition, TransitionKind};
+use crate::video_track::{ClipId, MAX_TRANSITION, Transition, TransitionKind};
+
+/// The groups of clip settings, like CapCut's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipTab {
+    Video,
+    Color,
+    Sound,
+    Speed,
+}
+
+impl ClipTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Video",
+            Self::Color => "Color",
+            Self::Sound => "Sound",
+            Self::Speed => "Speed",
+        }
+    }
+}
 
 /// Style editor. Every change applies to all selected captions or text
 /// items at once; fields where the selection disagrees show as mixed.
@@ -19,6 +43,8 @@ pub(crate) struct Inspector {
     text: Entity<TextInput>,
     /// The single item whose text the field is editing.
     editing: Option<(TextTrack, CaptionId)>,
+    tab: ClipTab,
+    slider: SliderDrag,
 }
 
 impl Inspector {
@@ -60,6 +86,8 @@ impl Inspector {
             track,
             text,
             editing: None,
+            tab: ClipTab::Video,
+            slider: SliderDrag::default(),
         }
     }
 }
@@ -229,6 +257,154 @@ impl Inspector {
         ]
     }
 
+    /// A named slider over one number of a clip's look.
+    #[allow(clippy::too_many_arguments)]
+    fn look_slider(
+        &self,
+        name: &'static str,
+        clip: ClipId,
+        value: f32,
+        range: SliderRange,
+        shown: String,
+        window: &mut Window,
+        set: impl Fn(&mut Look, f32) + 'static,
+    ) -> AnyElement {
+        let project = self.track.clone();
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .child(div().text_color(window.theme().colors.muted_foreground).child(name))
+                    .child(shown),
+            )
+            .child(slider(name, value, range, &self.slider, window, move |value, cx| {
+                project.update(cx, |project, cx| {
+                    // From the clip as it is now, not as last drawn.
+                    if let Some(mut look) = project.video.look(clip) {
+                        set(&mut look, value);
+                        project.set_look(clip, look, cx);
+                    }
+                })
+            }))
+            .into_any_element()
+    }
+
+    /// A button that sets a clip's look, pressed when `on`.
+    fn look_button(&self, name: &'static str, clip: ClipId, on: bool, look: Look) -> Button {
+        let project = self.track.clone();
+        Button::new(SharedString::from(format!("look-{name}")), name)
+            .size(ButtonSize::Small)
+            .variant(if on { ButtonVariant::Default } else { ButtonVariant::Outline })
+            .on_click(move |_, _, cx| project.update(cx, |project, cx| project.set_look(clip, look, cx)))
+    }
+
+    /// Placement and background removal.
+    fn placement_controls(&self, id: ClipId, look: Look, overlay: bool, window: &mut Window) -> Vec<AnyElement> {
+        let muted = window.theme().colors.muted_foreground;
+        let turned = |by: f32| Look { rotation: look.rotation + by, ..look };
+        let mut controls = Vec::new();
+        if !overlay {
+            let range = SliderRange { min: MIN_ZOOM, max: 3.0, rest: 1.0 };
+            let shown = format!("{:.0}%", look.zoom * 100.0);
+            controls.push(self.look_slider("Zoom", id, look.zoom, range, shown, window, |l, v| l.zoom = v));
+        }
+        let range = SliderRange { min: -180.0, max: 180.0, rest: 0.0 };
+        let shown = format!("{:.0}°", look.rotation);
+        controls.push(self.look_slider("Rotation", id, look.rotation, range, shown, window, |l, v| {
+            // The far right is -180 too: stop just short of jumping there.
+            l.rotation = v.min(179.9)
+        }));
+        let range = SliderRange { min: 0.0, max: 1.0, rest: 1.0 };
+        let shown = format!("{:.0}%", look.opacity * 100.0);
+        controls.push(self.look_slider("Opacity", id, look.opacity, range, shown, window, |l, v| l.opacity = v));
+
+        let reset = Look { color: look.color, key: look.key, ..Look::default() };
+        controls.push(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(self.look_button("↺ 90°", id, false, turned(-90.0)))
+                .child(self.look_button("↻ 90°", id, false, turned(90.0)))
+                .child(self.look_button("Mirror", id, look.flip_h, Look { flip_h: !look.flip_h, ..look }))
+                .child(self.look_button("Flip", id, look.flip_v, Look { flip_v: !look.flip_v, ..look }))
+                .child(self.look_button("Reset", id, false, reset).disabled(look.in_place()))
+                .into_any_element(),
+        );
+        controls.push(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("Drag the picture in the preview to move it.")
+                .into_any_element(),
+        );
+
+        let strength = look.key.map_or(0.5, |key| key.strength);
+        let keyed = |color| Look { key: Some(ChromaKey { color, strength }), ..look };
+        let is = |color| look.key.is_some_and(|key| key.color == color);
+        controls.push(
+            section(
+                "Remove background",
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(self.look_button("Off", id, look.key.is_none(), Look { key: None, ..look }))
+                    .child(self.look_button("Green", id, is(KeyColor::Green), keyed(KeyColor::Green)))
+                    .child(self.look_button("Blue", id, is(KeyColor::Blue), keyed(KeyColor::Blue))),
+            )
+            .into_any_element(),
+        );
+        if look.key.is_some() {
+            let range = SliderRange { min: 0.0, max: 1.0, rest: 0.5 };
+            let shown = format!("{:.0}%", strength * 100.0);
+            controls.push(self.look_slider("Strength", id, strength, range, shown, window, |l, v| {
+                if let Some(key) = &mut l.key {
+                    key.strength = v;
+                }
+            }));
+        }
+        controls
+    }
+
+    /// Filters and color adjustments.
+    fn color_controls(&self, id: ClipId, look: Look, window: &mut Window) -> Vec<AnyElement> {
+        let color = look.color;
+        let filters = FILTERS
+            .map(|(name, filter)| self.look_button(name, id, color == filter, Look { color: filter, ..look }));
+        let mut controls = vec![
+            section("Filters", div().flex().flex_wrap().gap_1().children(filters)).into_any_element(),
+        ];
+        type Set = fn(&mut ColorAdjust, f32);
+        let sliders: [(&'static str, f32, f32, Set); 6] = [
+            ("Brightness", color.brightness, -1.0, |c, v| c.brightness = v),
+            ("Contrast", color.contrast, -1.0, |c, v| c.contrast = v),
+            ("Saturation", color.saturation, -1.0, |c, v| c.saturation = v),
+            ("Temperature", color.temperature, -1.0, |c, v| c.temperature = v),
+            ("Fade", color.fade, 0.0, |c, v| c.fade = v),
+            ("Vignette", color.vignette, 0.0, |c, v| c.vignette = v),
+        ];
+        for (name, value, min, set) in sliders {
+            let range = SliderRange { min, max: 1.0, rest: 0.0 };
+            let shown = format!("{:.0}", value * 100.0);
+            controls.push(self.look_slider(name, id, value, range, shown, window, move |look, value| {
+                set(&mut look.color, value)
+            }));
+        }
+        let project = self.track.clone();
+        controls.push(
+            Button::new("colors-to-all", "Apply to all clips")
+                .size(ButtonSize::Small)
+                .variant(ButtonVariant::Outline)
+                .on_click(move |_, _, cx| project.update(cx, |project, cx| project.colors_to_all(id, cx)))
+                .into_any_element(),
+        );
+        controls
+    }
+
     fn transition_controls(&self, transition: Transition, window: &mut Window) -> Vec<AnyElement> {
         let colors = window.theme().colors;
         let project = &self.track;
@@ -340,6 +516,10 @@ impl Render for Inspector {
             fit: Option<crate::video_track::FitMode>,
             /// Audio lanes: (lane, ducked under the other tracks).
             duck: Option<(crate::video_track::LaneId, bool)>,
+            /// Clips with a picture.
+            look: Option<Look>,
+            /// A photo or freeze frame: no speed.
+            held: bool,
         }
         let clip = project.video.selected().and_then(|id| {
             if let Some((lane, clip)) = project.video.lane_clip(id) {
@@ -357,22 +537,30 @@ impl Render for Inspector {
                     overlay: video.then_some((clip.scale, clip.position)),
                     fit: None,
                     duck: (!video).then_some((lane.id, lane.duck)),
+                    look: video.then_some(clip.look),
+                    held: project.video.is_held(id),
                 });
             }
             let placed = project.video.placed().find(|placed| placed.clip.id == id)?;
             let asset = project.video.asset(placed.clip.media)?;
             Some(ClipView {
                 id,
-                title: "Video clip",
+                title: match (placed.clip.frozen, asset.info.still) {
+                    (true, _) => "Freeze frame",
+                    (_, true) => "Photo",
+                    _ => "Video clip",
+                },
                 name: asset.name.clone(),
                 start: placed.start,
                 source_start: placed.clip.source_start,
                 duration: placed.clip.duration,
                 volume: placed.clip.volume,
-                has_audio: asset.info.has_audio,
+                has_audio: asset.info.has_audio && !placed.clip.frozen,
                 overlay: None,
                 fit: asset.info.video.map(|_| placed.clip.fit),
                 duck: None,
+                look: asset.info.video.map(|_| placed.clip.look),
+                held: project.video.is_held(id),
             })
         });
         if let Some(clip) = clip {
@@ -539,6 +727,7 @@ impl Render for Inspector {
                         ),
                 )
             });
+            let dragged = clip.look.is_some_and(|look| look.offset != (0.0, 0.0));
             let layout = clip.overlay.map(|(scale, position)| {
                 let set_layout = |scale: f32, position: (f32, f32)| {
                     let project = self.track.clone();
@@ -590,12 +779,26 @@ impl Render for Inspector {
                         div().flex().flex_wrap().gap_1().children(places.map(|(name, place)| {
                             Button::new(SharedString::from(format!("place-{name}")), name)
                                 .size(ButtonSize::Small)
-                                .variant(if position == place {
+                                .variant(if position == place && !dragged {
                                     ButtonVariant::Default
                                 } else {
                                     ButtonVariant::Outline
                                 })
-                                .on_click(set_layout(scale, place))
+                                .on_click({
+                                    let set = set_layout(scale, place);
+                                    let project = self.track.clone();
+                                    move |event, window, cx| {
+                                        set(event, window, cx);
+                                        // Undo any dragging: the corner itself.
+                                        project.update(cx, |project, cx| {
+                                            if let Some(look) = project.video.look(id) {
+                                                let look = Look { offset: (0.0, 0.0), ..look };
+                                                project.video.set_look(id, look);
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                })
                         })),
                     ))
             });
@@ -620,16 +823,51 @@ impl Render for Inspector {
                     )),
                 )
             });
+            let tabs: Vec<ClipTab> = [
+                (ClipTab::Video, clip.look.is_some()),
+                (ClipTab::Color, clip.look.is_some()),
+                (ClipTab::Sound, clip.has_audio || clip.duck.is_some()),
+                (ClipTab::Speed, !clip.held),
+            ]
+            .into_iter()
+            .filter_map(|(tab, shown)| shown.then_some(tab))
+            .collect();
+            // The last tab used, if this clip has it.
+            let tab = if tabs.contains(&self.tab) { self.tab } else { tabs[0] };
+            let controls: Vec<AnyElement> = match (tab, clip.look) {
+                (ClipTab::Video, Some(look)) => {
+                    let mut controls: Vec<AnyElement> = Vec::new();
+                    controls.extend(fit.map(IntoElement::into_any_element));
+                    controls.extend(layout.map(IntoElement::into_any_element));
+                    controls.extend(self.placement_controls(id, look, clip.overlay.is_some(), window));
+                    controls
+                }
+                (ClipTab::Color, Some(look)) => self.color_controls(id, look, window),
+                (ClipTab::Sound, _) => [
+                    sound.map(IntoElement::into_any_element),
+                    fades.map(IntoElement::into_any_element),
+                    duck.map(IntoElement::into_any_element),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                _ => vec![speed_section.into_any_element()],
+            };
+            let tab_buttons = tabs.into_iter().map(|choice| {
+                Button::new(SharedString::from(format!("tab-{}", choice.label())), choice.label())
+                    .size(ButtonSize::Small)
+                    .variant(if choice == tab { ButtonVariant::Secondary } else { ButtonVariant::Ghost })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tab = choice;
+                        cx.notify();
+                    }))
+            });
             return panel
                 .child(Label::new(clip.title))
-                .child(div().text_sm().child(clip.name))
+                .child(div().flex_none().text_sm().truncate().child(clip.name))
+                .child(div().flex().flex_wrap().gap_1().children(tab_buttons))
                 .child(Separator::horizontal())
-                .when_some(fit, |this, fit| this.child(fit))
-                .when_some(sound, |this, sound| this.child(sound))
-                .when_some(fades, |this, fades| this.child(fades))
-                .when_some(duck, |this, duck| this.child(duck))
-                .child(speed_section)
-                .when_some(layout, |this, layout| this.child(layout))
+                .children(controls)
                 .child(Separator::horizontal())
                 .child(row("Starts at", format_duration(clip.start)))
                 .child(row("Duration", format_duration(clip.duration)))

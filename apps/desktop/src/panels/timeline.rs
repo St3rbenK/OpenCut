@@ -640,7 +640,7 @@ impl Timeline {
                 let handles = is_selected.then(|| {
                     self.handles(
                         ("lane-clip-handle", id),
-                        gpui::white().opacity(0.9),
+                        colors.foreground.opacity(0.9),
                         move |edge| DragKind::TrimLaneClip(id, edge),
                         cx,
                     )
@@ -667,7 +667,7 @@ impl Timeline {
                     .whitespace_nowrap()
                     .cursor(CursorStyle::OpenHand)
                     .bg(color.opacity(if muted { 0.2 } else { 0.5 }))
-                    .border_color(if is_selected { gpui::white() } else { color.opacity(0.8) })
+                    .border_color(if is_selected { colors.foreground } else { color.opacity(0.8) })
                     .when_some(peaks.filter(|_| kind == LaneKind::Audio), |this, peaks| {
                         this.child(waveform(peaks, source_start, duration * speed, gpui::white().opacity(0.35)))
                     })
@@ -747,12 +747,14 @@ impl Timeline {
                 name: project
                     .video
                     .asset(placed.clip.media)
-                    .map(|asset| asset.name.clone())
+                    .map(|asset| {
+                        if placed.clip.frozen { format!("❄ {}", asset.name) } else { asset.name.clone() }
+                    })
                     .unwrap_or_default(),
                 thumbnail: project.thumbnails.get(&placed.clip.media).cloned(),
                 has_transition: project.video.transition_after(placed.clip.id).is_some(),
                 source_start: placed.clip.source_start,
-                peaks: (placed.clip.volume > 0.0)
+                peaks: (placed.clip.volume > 0.0 && !placed.clip.frozen)
                     .then(|| project.waveforms.get(&placed.clip.media).cloned())
                     .flatten(),
                 speed: placed.clip.speed,
@@ -774,7 +776,7 @@ impl Timeline {
             let handles = (selected && !dragging).then(|| {
                 self.handles(
                     ("clip-handle", id),
-                    gpui::white().opacity(0.9),
+                    colors.foreground.opacity(0.9),
                     move |edge| DragKind::TrimClip(id, edge),
                     cx,
                 )
@@ -798,7 +800,7 @@ impl Timeline {
                     .cursor(CursorStyle::OpenHand)
                     .bg(colors.chart_1.opacity(0.5))
                     .border_color(if selected {
-                        gpui::white()
+                        colors.foreground
                     } else {
                         colors.chart_1.opacity(0.8)
                     })
@@ -869,7 +871,7 @@ impl Timeline {
                             if active {
                                 this.bg(colors.primary)
                                     .text_color(colors.primary_foreground)
-                                    .border_color(gpui::white())
+                                    .border_color(colors.foreground)
                             } else if clip.has_transition {
                                 this.bg(colors.chart_3)
                                     .text_color(gpui::white())
@@ -936,6 +938,8 @@ impl Render for Timeline {
         let playhead = project.playhead;
         let playing = project.is_playing();
         let exporting = project.export_progress();
+        let exported = project.exported.clone();
+        let detachable = project.video.selected().is_some_and(|clip| project.video.can_detach_audio(clip));
         let (can_undo, can_redo) = (project.can_undo(), project.can_redo());
         let fraction = move |time: f64| relative((time / span) as f32);
 
@@ -1070,6 +1074,25 @@ impl Render for Timeline {
                             })),
                     )
                     .child(
+                        Button::new("duplicate", "Duplicate")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .on_click(on_project(&self.project, |project, cx| project.duplicate(cx))),
+                    )
+                    .child(
+                        Button::new("freeze", "Freeze (F)")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .on_click(on_project(&self.project, |project, cx| project.freeze_frame(cx))),
+                    )
+                    .child(
+                        Button::new("detach-audio", "Detach audio")
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .disabled(!detachable)
+                            .on_click(on_project(&self.project, |project, cx| project.detach_audio(cx))),
+                    )
+                    .child(
                         Button::new("delete", "Delete")
                             .size(ButtonSize::Small)
                             .variant(ButtonVariant::Outline)
@@ -1112,6 +1135,14 @@ impl Render for Timeline {
                             .on_click(cx.listener(|this, _, _, cx| this.set_zoom(1.0, cx))),
                     )
                     .child(div().flex_1())
+                    .when_some(exported, |this, path| {
+                        this.child(
+                            Button::new("show-export", "Show file")
+                                .size(ButtonSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                    })
                     .map(|this| match exporting {
                         Some(fraction) => this
                             .child(

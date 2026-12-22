@@ -9,7 +9,7 @@ use gpui::{
 mod audio;
 // The editing engine, shared with the Android app.
 use editor::{
-    autocaption, captions, export, history, paths, project_file, render, video_track,
+    autocaption, captions, export, history, look, paths, project_file, render, video_track,
 };
 mod components;
 mod frames;
@@ -61,6 +61,8 @@ fn main() {
                     title: Some(SharedString::from("OpenCut")),
                     ..Default::default()
                 }),
+                // Matches the Linux menu entry, for its icon and name.
+                app_id: Some("app.opencut.OpenCut".into()),
                 window_bounds: Some(WindowBounds::Maximized(bounds)),
                 ..Default::default()
             },

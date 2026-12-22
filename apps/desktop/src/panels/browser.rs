@@ -70,10 +70,16 @@ impl Browser {
         });
         let project = self.project.clone();
         cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let _ = project.update(cx, |project, cx| project.import_to(paths, target, cx));
+            let paths = paths.await;
+            let _ = project.update(cx, |project, cx| match paths {
+                Ok(Ok(Some(paths))) => project.import_to(paths, target, cx),
+                Ok(Err(error)) => {
+                    project.status =
+                        Some(format!("No file dialog here ({error}): drop files on the window instead").into());
+                    cx.notify();
+                }
+                _ => {}
+            });
         })
         .detach();
     }
@@ -381,6 +387,7 @@ impl Browser {
         let items = project.video.media().iter().map(|asset| {
             let thumbnail = project.thumbnails.get(&asset.id).cloned();
             let details = match asset.info.video {
+                Some(video) if asset.info.still => format!("Photo · {}×{}", video.width, video.height),
                 Some(video) => format!(
                     "{} · {}×{}",
                     format_duration(asset.info.duration),
@@ -511,7 +518,8 @@ impl Browser {
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
                                 .child(
-                                    "Import videos (mp4, mov, mkv, webm…): they go to the end of \
+                                    "Import videos (mp4, mov, mkv, webm…) and photos (png, jpg, \
+                                     webp), or drop them on the window: they go to the end of \
                                      the main track. Music and other sound go to an audio track \
                                      at the playhead. Use + Overlay to lay a video over the main one.",
                                 ),

@@ -15,9 +15,10 @@ use crate::panels::{format_duration, on_project, select_caption_on_click};
 use crate::project::{Project, TextTrack};
 use crate::theme::ActiveTheme;
 
-/// Largest the preview frame is drawn; caption sizes are given for a
-/// 360-pixel-high frame and scale with it.
-const MAX_FRAME: (f32, f32) = (640., 360.);
+/// Caption sizes are given for a frame this high, and scale with it.
+const REFERENCE_HEIGHT: f32 = 360.;
+/// Kept clear around the frame: padding, and the transport below it.
+const ROOM: (f32, f32) = (24., 130.);
 
 struct TextDrag {
     id: CaptionId,
@@ -25,8 +26,18 @@ struct TextDrag {
     anchor: (f32, f32),
 }
 
+/// A clip's picture being moved around the frame.
+struct ClipDrag {
+    id: crate::video_track::ClipId,
+    origin: Point<Pixels>,
+    /// Its look's offset.
+    from: (f32, f32),
+    /// The move has begun (a plain click changes nothing).
+    moved: bool,
+}
+
 /// The frame under the playhead with its captions and text, and the
-/// transport. Text items can be dragged around the frame.
+/// transport. Text items and the selected clip can be dragged around it.
 pub(crate) struct Preview {
     project: Entity<Project>,
     focus: FocusHandle,
@@ -35,6 +46,7 @@ pub(crate) struct Preview {
     image: Option<Arc<RenderImage>>,
     frame_bounds: Rc<Cell<Bounds<Pixels>>>,
     drag: Option<TextDrag>,
+    clip_drag: Option<ClipDrag>,
     /// The format menu is open.
     choosing_format: bool,
 }
@@ -69,6 +81,7 @@ impl Preview {
             image: None,
             frame_bounds: Rc::new(Cell::new(Bounds::default())),
             drag: None,
+            clip_drag: None,
             choosing_format: false,
         }
     }
@@ -101,10 +114,69 @@ impl Preview {
         cx.notify();
     }
 
-    fn frame_size(&self, cx: &Context<Self>) -> (f32, f32) {
+    /// As big as fits this panel: half the window's width, and the two
+    /// thirds of its height above the timeline.
+    fn frame_size(&self, window: &Window, cx: &Context<Self>) -> (f32, f32) {
         let (w, h) = self.project.read(cx).video.output_size();
-        let scale = (MAX_FRAME.0 / w as f32).min(MAX_FRAME.1 / h as f32);
+        let window = window.viewport_size();
+        let room_x = (f32::from(window.width) / 2. - ROOM.0).max(160.);
+        let room_y = (f32::from(window.height) * 2. / 3. - ROOM.1).max(90.);
+        let scale = (room_x / w as f32).min(room_y / h as f32);
         (w as f32 * scale, h as f32 * scale)
+    }
+
+    /// Grabs the selected clip if it is on screen, or else picks the main
+    /// clip under the playhead.
+    fn grab_clip(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let (video, at) = (&project.video, project.playhead);
+        let main = video.clip_at(at).filter(|placed| {
+            video.asset(placed.clip.media).is_some_and(|asset| asset.info.video.is_some())
+        });
+        let overlay = video.selected().and_then(|id| video.lane_clip(id)).filter(|(lane, clip)| {
+            lane.kind == crate::video_track::LaneKind::Video && clip.start <= at && at < clip.end()
+        });
+        let (id, from) = match (overlay, main) {
+            (Some((_, clip)), _) => (clip.id, clip.look.offset),
+            (None, Some(placed)) => (placed.clip.id, placed.clip.look.offset),
+            (None, None) => return,
+        };
+        if video.selected() != Some(id) {
+            self.project.update(cx, |project, cx| project.select_clip(id, cx));
+        }
+        self.clip_drag = Some(ClipDrag { id, origin: event.position, from, moved: false });
+    }
+
+    fn drag_clip(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let bounds = self.frame_bounds.get();
+        let Some(drag) = &mut self.clip_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) || bounds.size.width <= px(0.) {
+            self.clip_drag = None;
+            return;
+        }
+        let delta = event.position - drag.origin;
+        if !drag.moved && delta.x.abs() < px(3.) && delta.y.abs() < px(3.) {
+            return;
+        }
+        let first = !std::mem::replace(&mut drag.moved, true);
+        // Near where it started out it settles exactly there.
+        let settle = |value: f32| if value.abs() < 0.012 { 0.0 } else { value };
+        let place = (
+            settle(drag.from.0 + delta.x / bounds.size.width),
+            settle(drag.from.1 + delta.y / bounds.size.height),
+        );
+        let id = drag.id;
+        self.project.update(cx, |project, cx| {
+            if first {
+                project.checkpoint();
+            }
+            if let Some(look) = project.video.look(id) {
+                project.video.set_look(id, crate::look::Look { offset: place, ..look });
+            }
+            cx.notify();
+        });
     }
 
     fn drag_text(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -158,8 +230,8 @@ fn text_box(
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
-        let (frame_width, frame_height) = self.frame_size(cx);
-        let scale = frame_height / MAX_FRAME.1;
+        let (frame_width, frame_height) = self.frame_size(window, cx);
+        let scale = frame_height / REFERENCE_HEIGHT;
         let project = self.project.read(cx);
         let playhead = project.playhead;
 
@@ -174,6 +246,7 @@ impl Render for Preview {
             slots[slot].push(
                 text_box(caption, selected, scale, colors.ring)
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(select_caption_on_click(&self.project, caption.id))
                     .into_any_element(),
             );
@@ -280,15 +353,29 @@ impl Render for Preview {
                             .size_full(),
                     )
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        this.drag_text(event, cx)
+                        this.drag_text(event, cx);
+                        this.drag_clip(event, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus);
+                            this.grab_clip(event, cx);
+                        }),
+                    )
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _: &MouseUpEvent, _, _| this.drag = None),
+                        cx.listener(|this, _: &MouseUpEvent, _, _| {
+                            this.drag = None;
+                            this.clip_drag = None;
+                        }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(|this, _: &MouseUpEvent, _, _| this.drag = None),
+                        cx.listener(|this, _: &MouseUpEvent, _, _| {
+                            this.drag = None;
+                            this.clip_drag = None;
+                        }),
                     )
                     .when_some(self.image.clone(), |this, image| {
                         this.child(img(image).absolute().size_full().object_fit(ObjectFit::Contain))

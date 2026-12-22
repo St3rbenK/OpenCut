@@ -1,7 +1,7 @@
 name: Desktop release
 
-# Builds the GPUI desktop app for macOS (universal: Apple silicon + Intel)
-# and Windows (x86_64), with the FFmpeg libraries it decodes with, and
+# Builds the GPUI desktop app for macOS (universal: Apple silicon + Intel),
+# Windows (x86_64) and Linux (x86_64), with the FFmpeg libraries it decodes with, and
 # publishes them as a GitHub release.
 # Push a tag like `desktop-v0.2.0`, or run it by hand with a tag name.
 # The builds are not code-signed or notarized yet.
@@ -201,6 +201,58 @@ jobs:
             dist/*.zip
             dist/*-setup.exe
 
+  linux:
+    name: Linux (x86_64)
+    # The oldest runner whose glibc (2.35) the FFmpeg prebuilt accepts.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned versions
+        id: pins
+        run: |
+          echo "rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "bun=$(sed -n 's/^bun *= *"\(.*\)"/\1/p' .prototools)" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg=$(jq -r .version crates/media/setup/ffmpeg.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.pins.outputs.bun }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libasound2-dev libfontconfig-dev libwayland-dev \
+            libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev fonts-dejavu-core
+
+      - name: Get FFmpeg (pinned prebuilt)
+        run: bun run crates/media/setup/setup.ts
+
+      - name: Test the engine and build
+        run: |
+          export FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-linux-x86_64"
+          export LD_LIBRARY_PATH="$FFMPEG_DIR/lib"
+          export GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
+          cargo test --release -p opencut-media -p opencut-editor
+          cargo build --release -p opencut-desktop
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          apps/desktop/packaging/linux/package.sh target/release/opencut-desktop \
+            ".cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-linux-x86_64" "${TAG#desktop-v}" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.tar.gz
+
   android:
     name: Android (APK)
     runs-on: ubuntu-latest
@@ -252,9 +304,15 @@ jobs:
 
   release:
     name: Publish release
-    needs: [macos, windows, android]
+    needs: [macos, windows, linux, android]
+    # The Android app is a preview: it doesn't hold back the desktop ones.
+    if: >-
+      !cancelled() && needs.macos.result == 'success' && needs.windows.result == 'success'
+      && needs.linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -271,58 +329,19 @@ jobs:
           target_commitish: ${{ github.sha }}
           prerelease: true
           files: dist/*
-          body: |
-            OpenCut desktop app, built with GPUI (100% Rust), decoding with FFmpeg.
-
-            **What it does** (the timeline works like CapCut's)
-            - **Projects**: save and open `.opencut` projects, recent projects, autosave with recovery, and
-              relinking media that moved. OpenCut tells you when a new version is out.
-            - **Format**: 16:9, 9:16 (TikTok/Reels/Shorts), 1:1, 4:5, 4:3 or original; clips fit or fill the frame.
-            - **Export window**: resolution up to 4K, frame rate, quality, and the expected file size.
-            - **Snap** and **waveforms** on the timeline.
-            - **Speed** 0.25×–4× per clip (the voice keeps its pitch), **fade in/out** per clip, and
-              **auto-duck** to lower music under a voice.
-            - Import videos and audio; they go to the end of the main track.
-            - Hold and drag on the ruler to move the playhead; Space plays with sound.
-            - Multiple tracks: overlay videos (picture in picture, with size and position) and audio tracks for
-              music and narration; volume per clip, mute per track, all mixed together.
-            - Drag clips to reorder them; drag captions and text to move them; drag the edges of the selected item to trim it.
-            - Split (S) and delete (Backspace).
-            - Transitions on any cut: dissolve, fade to black, wipe, slide.
-            - Text: add titles and labels, type them in the inspector, drag them in the preview.
-            - Captions: select several at once (Shift-click for a range, Cmd/Ctrl-click to add or remove)
-              and change font size, color, bold, italic, background and position together. Import and export `.srt`.
-            - **Auto captions**: speech becomes timed captions in 30 languages (or detected automatically).
-              Listen to all tracks, one track (e.g. only the narration) or the selected clip; only captions in
-              that stretch are replaced. Runs on your computer; download a speech model (82, 264 or 539 MB) once.
-            - **Undo / redo**: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z (or Ctrl+Y).
-            - **Export video**: an MP4 (H.264 + AAC) with transitions, text and captions burned in.
-
-            **Downloads**
-            - macOS 11+ (Apple silicon + Intel): open the `.dmg` and drag OpenCut onto Applications
-            - Windows 10/11 (x64): run `OpenCut-…-setup.exe` (no administrator rights needed);
-              or the portable `.zip`: unzip the whole folder and run `OpenCut.exe`
-            - Android 7.0+ (preview): `OpenCut-…-android.apk`; allow installing from your browser or files app
-
-            These builds are not code-signed yet.
-            - macOS: right-click OpenCut.app → Open the first time, or run
-              `xattr -cr /Applications/OpenCut.app`.
-            - Windows: in the SmartScreen prompt choose "More info" → "Run anyway".
-
-            FFmpeg is included under the LGPL 2.1 (licence and build recipe in the app's FFmpeg folder).
+          body_path: apps/desktop/RELEASE_NOTES.md
 
       - name: Retry publishing with the gh CLI
         if: steps.publish.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          printf '%s\n' "OpenCut desktop app, built with GPUI (100% Rust). See the README for what's new." > notes.md
           for attempt in 1 2 3 4 5; do
             if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber && exit 0
             else
               gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-                --title "OpenCut Desktop $TAG" --notes-file notes.md && exit 0
+                --title "OpenCut Desktop $TAG" --notes-file apps/desktop/RELEASE_NOTES.md && exit 0
             fi
             echo "attempt $attempt failed; retrying in $((attempt * 30)) s"
             sleep $((attempt * 30))

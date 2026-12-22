@@ -30,12 +30,17 @@ The timeline works like CapCut's:
 - **Move**: drag a clip to reorder it on the main track (it stays gap-free); drag captions or text to move them in time. Several selected captions move together.
 - **Trim**: select a clip, caption or text and drag its edges.
 - **S** (or Cmd/Ctrl-B) splits the clip under the playhead; **Backspace** deletes what is selected.
-- **Transitions**: click the square on a cut between two clips. Dissolve, fade to black, wipe or slide, 0.1–3 s, set in the inspector.
+- **Transitions**: click the square on a cut between two clips. Dissolve, fade to black, flash white, wipes, slides, zoom or circle, 0.1–3 s, set in the inspector.
+- **Detach audio** (Cmd/Ctrl-Shift-D, or the timeline toolbar) moves the selected video's sound to an audio track of its own, in sync, and silences the video.
+- **Photos** (PNG, JPEG, WebP, BMP) work as clips of any length, on the main track or as overlays; transparency is kept.
+- **Placement**: zoom, rotation, opacity, mirror and flip in the inspector's Video tab; drag the picture in the preview to move it. *Remove background* makes a green or blue screen see-through.
+- **Color**: ready-made filters and brightness, contrast, saturation, temperature, fade and vignette sliders (double-click a slider to reset it). *Apply to all clips* copies them everywhere.
+- **Freeze (F)** holds the picture under the playhead for two seconds; trim its edges for longer. **Cmd/Ctrl-D** duplicates; **Cmd/Ctrl-C/X/V** copy, cut and paste clips, captions and text. The **?** button lists every shortcut.
 - **Text**: the Text tab adds a text, title or label at the playhead. Type its words in the inspector, style it like captions, and drag it in the preview to place it.
 - **Zoom**: the −/+ buttons or Cmd/Ctrl + scroll; the tracks scroll sideways.
 - **Undo / redo**: Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z (or Ctrl+Y), also in the timeline toolbar. A drag or a burst of typing is one step.
 - **Auto captions** (Captions tab): choose what to *listen to*, like Kdenlive's speech-to-text: all tracks as you hear them, the main track, one overlay or audio track (heard even if muted), or the selected clip. Only captions in that stretch of the timeline are replaced. It transcribes the speech into timed captions with [whisper.cpp](https://github.com/ggml-org/whisper.cpp), on this computer. Pick the spoken language (30 listed, or Auto) and a model: Faster (base, 82 MB), Better (small, 264 MB) or Best (medium, 539 MB). Each model knows every language; the models list has a Download button for the ones not on this computer yet. Models are downloaded once into the app data folder and checked by SHA-256. The result replaces the captions as one undoable step. The test that runs a real model is ignored by default: `OPENCUT_SPEECH_FIXTURE=clip.mp4 cargo test -p opencut-desktop -- --ignored transcribes`. Build it with `GGML_NATIVE=OFF` for binaries that run on other machines.
-- **Export video** opens the export window: resolution (720p, 1080p, 2K, 4K or the video's own), frame rate, quality, and the expected file size. It renders the timeline to an MP4 with transitions, text and captions burned in: H.264 from the system encoder (VideoToolbox on macOS, Media Foundation on Windows), falling back to MPEG-4 where there is none, and AAC sound. Size and frame rate follow the first clip, up to 1080p.
+- **Export video** opens the export window: resolution (720p, 1080p, 2K, 4K or the video's own), frame rate, quality, and the expected file size. It renders the timeline to an MP4 with transitions, text and captions burned in: H.264 from the system encoder (VideoToolbox on macOS, Media Foundation on Windows) or, on Linux, Cisco's OpenH264, downloaded from Cisco on the first export and checked by SHA-256; falling back to MPEG-4 where there is none, and AAC sound. Size and frame rate follow the first clip, up to 1080p.
 
 ## Captions
 
@@ -78,4 +83,4 @@ The first build compiles GPUI from source and takes a while. The root `Cargo.loc
 
 ## Releases
 
-Pushing a `desktop-v*` tag runs `.github/workflows/desktop-release.yml`, which builds a universal macOS `.app` (`.dmg`/`.zip`) and a Windows `.exe` (`.zip`), each with the FFmpeg libraries it needs, and publishes them as a GitHub release. The builds are not code-signed yet.
+Pushing a `desktop-v*` tag runs `.github/workflows/desktop-release.yml`, which builds a universal macOS `.app` (`.dmg`/`.zip`), a Windows `.exe` (installer/`.zip`) and a Linux `.tar.gz` (with `install.sh`), each with the FFmpeg libraries it needs, and publishes them as a GitHub release with the text of `apps/desktop/RELEASE_NOTES.md` (update it for each version). The builds are not code-signed yet.

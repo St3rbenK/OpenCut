@@ -14,8 +14,9 @@ use crate::captions::{CaptionId, CaptionStyle, CaptionTrack, Edge, SelectMode};
 use crate::export::{ExportEvent, ExportJob};
 use crate::history::{EditState, History};
 use crate::frames::to_render_image;
+use crate::look::Look;
 use crate::video_track::{
-    CaptionSource, ClipId, DEFAULT_TRANSITION, LaneId, LaneKind, MediaId, Transition, TransitionKind,
+    CaptionSource, ClipId, CopiedClip, DEFAULT_TRANSITION, LaneId, LaneKind, MediaId, Transition, TransitionKind,
     VideoTrack,
 };
 
@@ -32,6 +33,15 @@ pub(crate) enum TextTrack {
     Captions,
     Texts,
 }
+
+/// What Copy took: a clip, or captions or text items.
+pub(crate) enum Clipboard {
+    Clip(CopiedClip),
+    Items(TextTrack, Vec<crate::captions::Caption>),
+}
+
+/// How long a freeze frame holds, at first.
+const FREEZE_DURATION: f64 = 2.0;
 
 /// Ready-made text styles in the Text tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +133,9 @@ pub(crate) struct Project {
     /// What automatic captions listen to.
     pub caption_source: CaptionSource,
     history: History,
+    clipboard: Option<Clipboard>,
+    /// The last video exported, to show it in its folder.
+    pub exported: Option<PathBuf>,
 }
 
 pub(crate) struct ExportProgress {
@@ -160,6 +173,8 @@ impl Project {
             caption_language: Language::from_system(),
             caption_source: CaptionSource::All,
             history: History::default(),
+            clipboard: None,
+            exported: None,
         }
     }
 
@@ -468,6 +483,116 @@ impl Project {
         cx.notify();
     }
 
+    /// Sound and playhead after clips came or went.
+    fn clips_changed(&mut self, cx: &mut Context<Self>) {
+        self.playhead = self.playhead.min(self.duration());
+        if self.playing {
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
+    /// Holds the picture under the playhead for a couple of seconds.
+    pub(crate) fn freeze_frame(&mut self, cx: &mut Context<Self>) {
+        if self.video.clip_at(self.playhead).is_none() {
+            self.status = Some("Put the playhead on a main-track clip to freeze its picture".into());
+            return cx.notify();
+        }
+        self.checkpoint();
+        self.clear_selection(cx);
+        self.video.freeze_at(self.playhead, FREEZE_DURATION);
+        self.clips_changed(cx);
+    }
+
+    pub(crate) fn copy(&mut self, _: &mut Context<Self>) {
+        let items = [TextTrack::Texts, TextTrack::Captions].into_iter().find_map(|which| {
+            let items: Vec<_> = self.track(which).selected_captions().cloned().collect();
+            (!items.is_empty()).then_some(Clipboard::Items(which, items))
+        });
+        if let Some(copied) = items.or_else(|| self.video.copy_selected().map(Clipboard::Clip)) {
+            self.clipboard = Some(copied);
+        }
+    }
+
+    pub(crate) fn cut(&mut self, cx: &mut Context<Self>) {
+        self.copy(cx);
+        self.delete_selected(cx);
+    }
+
+    pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(clipboard) = self.clipboard.take() else {
+            return;
+        };
+        self.checkpoint();
+        self.clear_selection(cx);
+        let at = self.playhead;
+        match &clipboard {
+            Clipboard::Clip(clip) => {
+                self.video.paste(clip, at);
+            }
+            Clipboard::Items(which, items) => self.track_mut(*which).paste(items, at),
+        }
+        self.clipboard = Some(clipboard);
+        self.clips_changed(cx);
+    }
+
+    /// Copies what is selected right after itself.
+    pub(crate) fn duplicate(&mut self, cx: &mut Context<Self>) {
+        if self.video.selected().is_some() {
+            self.checkpoint();
+            self.video.duplicate_selected();
+            return self.clips_changed(cx);
+        }
+        for which in [TextTrack::Texts, TextTrack::Captions] {
+            let items: Vec<_> = self.track(which).selected_captions().cloned().collect();
+            if let Some(end) = items.iter().map(|item| item.end).max_by(f64::total_cmp) {
+                self.checkpoint();
+                self.track_mut(which).paste(&items, end);
+                return cx.notify();
+            }
+        }
+    }
+
+    /// Moves the selected video clip's sound to an audio track of its own.
+    pub(crate) fn detach_audio(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.video.selected().filter(|clip| self.video.can_detach_audio(*clip)) else {
+            self.status = Some("Select a video clip with sound to detach its audio".into());
+            return cx.notify();
+        };
+        self.checkpoint();
+        self.video.detach_audio(clip);
+        self.status = Some("The sound is on its own audio track now".into());
+        self.clips_changed(cx);
+    }
+
+    /// Placement, color or background of a clip: one undo step per drag.
+    pub(crate) fn set_look(&mut self, clip: ClipId, look: Look, cx: &mut Context<Self>) {
+        self.checkpoint_coalesced(format!("look-{clip}"));
+        self.video.set_look(clip, look);
+        cx.notify();
+    }
+
+    pub(crate) fn colors_to_all(&mut self, clip: ClipId, cx: &mut Context<Self>) {
+        self.checkpoint();
+        self.video.colors_to_all(clip);
+        self.status = Some("Colors applied to every clip (undo to go back)".into());
+        cx.notify();
+    }
+
+    /// Jumps to the previous or next cut on the main track.
+    pub(crate) fn seek_cut(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let cuts = self.video.placed().map(|placed| placed.start).chain([0.0, self.duration()]);
+        let at = self.playhead;
+        let target = if forward {
+            cuts.filter(|cut| *cut > at + 0.001).min_by(f64::total_cmp)
+        } else {
+            cuts.filter(|cut| *cut < at - 0.001).max_by(f64::total_cmp)
+        };
+        if let Some(target) = target {
+            self.seek(target, cx);
+        }
+    }
+
     pub(crate) fn delete_selected(&mut self, cx: &mut Context<Self>) {
         self.checkpoint();
         let deleted_clip = self.video.delete_selected();
@@ -592,14 +717,14 @@ impl Project {
                 for (path, info) in results {
                     match info {
                         Ok(info) => {
-                            let has_video = info.video.is_some();
+                            let (has_video, still) = (info.video.is_some(), info.still);
                             let id = project.video.add_media(path.clone(), info);
                             let at = project.playhead;
                             match (has_video, target) {
-                                (true, ImportTarget::Main) => {
+                                (true, _) if still || target == ImportTarget::Main => {
                                     project.video.append(id);
                                 }
-                                (false, _) | (true, ImportTarget::Audio) => {
+                                _ => {
                                     project.video.add_to_lane(LaneKind::Audio, id, at);
                                 }
                             }
@@ -697,19 +822,19 @@ impl Project {
             cx.notify();
             return;
         }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let directory = ["Movies", "Videos"]
-            .iter()
-            .map(|name| home.join(name))
-            .find(|dir| dir.is_dir())
-            .unwrap_or(home);
-        let chosen = cx.prompt_for_new_path(&directory, Some("OpenCut export.mp4"));
+        let directory = crate::paths::videos_dir();
+        let name = match &self.file {
+            Some(_) => format!("{}.mp4", self.name()),
+            None => "OpenCut export.mp4".to_string(),
+        };
+        let chosen = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(mut path))) = chosen.await else {
-                return;
+            let mut path = match chosen.await {
+                Ok(Ok(Some(path))) => path,
+                // No file dialogs on this desktop (Linux without a portal):
+                // save under a free name in the videos folder.
+                Ok(Err(_)) => crate::paths::unused(directory.join(name)),
+                _ => return,
             };
             if path.extension().is_none() {
                 path.set_extension("mp4");
@@ -736,6 +861,7 @@ impl Project {
             fraction: 0.0,
             cancel,
         });
+        self.exported = None;
         self.status = Some("Exporting…".into());
         cx.notify();
 
@@ -754,6 +880,7 @@ impl Project {
                             project.status = Some(
                                 format!("Exported {} ({encoder})", path.display()).into(),
                             );
+                            project.exported = Some(path.clone());
                         }
                         ExportEvent::Failed(error) => {
                             project.export = None;
@@ -1049,16 +1176,7 @@ impl Project {
             .file
             .as_ref()
             .and_then(|path| path.parent().map(PathBuf::from))
-            .or_else(|| {
-                let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-                let home = PathBuf::from(home);
-                Some(["Movies", "Videos", "Documents"]
-                    .iter()
-                    .map(|name| home.join(name))
-                    .find(|dir| dir.is_dir())
-                    .unwrap_or(home))
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
+            .unwrap_or_else(crate::paths::videos_dir);
         let name = format!("{}.{}", self.name(), crate::project_file::EXTENSION);
         let chosen = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn(async move |this, cx| {
