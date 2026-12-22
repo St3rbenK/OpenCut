@@ -202,12 +202,20 @@ fun TimelineView(editor: Editor, onAdd: () -> Unit, onCut: (Clip) -> Unit, modif
         val step = listOf(0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0)
             .firstOrNull { it * pixelsPerSecond >= 70f } ?: 600.0
         rulerPaint.textSize = 10.dp.toPx()
-        var tick = (time(0f, width) / step).toInt().coerceAtLeast(0) * step
-        while (x(tick, width) < width) {
+        // Labels every other tick (whole seconds at the finest zoom), dots
+        // in between, like CapCut.
+        val first = (time(0f, width) / step).toLong().coerceAtLeast(0)
+        var n = first
+        while (x(n * step, width) < width) {
+            val tick = n * step
             val tx = x(tick, width)
-            drawLine(Color.White.copy(alpha = 0.3f), Offset(tx, ruler - 6.dp.toPx()), Offset(tx, ruler), 1.dp.toPx())
-            drawContext.canvas.nativeCanvas.drawText(formatTime(tick).substringBefore('.'), tx + 3.dp.toPx(), ruler - 8.dp.toPx(), rulerPaint)
-            tick += step
+            if (n % 2 == 0L) {
+                drawLine(Color.White.copy(alpha = 0.3f), Offset(tx, ruler - 6.dp.toPx()), Offset(tx, ruler), 1.dp.toPx())
+                drawContext.canvas.nativeCanvas.drawText(formatTime(tick).substringBefore('.'), tx + 3.dp.toPx(), ruler - 8.dp.toPx(), rulerPaint)
+            } else {
+                drawCircle(Color.White.copy(alpha = 0.4f), 1.5.dp.toPx(), Offset(tx, ruler - 3.dp.toPx()))
+            }
+            n++
         }
         labelPaint.textSize = 11.dp.toPx()
 
@@ -292,7 +300,7 @@ fun TimelineView(editor: Editor, onAdd: () -> Unit, onCut: (Clip) -> Unit, modif
 
 private fun speedLabel(clip: Clip): String {
     if (abs(clip.speed - 1.0) < 1e-6) return clip.name
-    val speed = "%.2f".format(clip.speed).trimEnd('0').trimEnd('.')
+    val speed = "%.2f".format(java.util.Locale.ROOT, clip.speed).trimEnd('0').trimEnd('.')
     return "${speed}× ${clip.name}"
 }
 

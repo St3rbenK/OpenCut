@@ -4,6 +4,7 @@
 //! session. Panics become error strings instead of taking the app down.
 
 pub mod session;
+mod logcat;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -63,6 +64,7 @@ pub extern "system" fn Java_app_opencut_android_Engine_init(
     let version = string(&mut env, &version);
     editor::paths::set_app_data_dir(data_dir.into());
     editor::set_app_version(&version);
+    logcat::route_ffmpeg_log();
 }
 
 #[unsafe(no_mangle)]

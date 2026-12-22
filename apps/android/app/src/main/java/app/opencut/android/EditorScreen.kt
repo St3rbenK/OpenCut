@@ -63,6 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -224,7 +225,8 @@ fun EditorScreen(project: File?, onClose: () -> Unit) {
             Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF111111))
-                .horizontalScroll(rememberScrollState())
+                // A fresh scroll per mode, so each tool set starts at its first tool.
+                .horizontalScroll(key(clip != null, item != null) { rememberScrollState() })
                 .padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -329,7 +331,7 @@ private fun Sheets(
                     // A log scale, so 1× sits in the middle of 0.25×–4×.
                     var position by remember(clip.id) { mutableFloatStateOf((ln(clip.speed) / ln(4.0)).toFloat()) }
                     val speed = 4.0.pow(position.toDouble())
-                    Text("%.2f×".format(speed), color = Color.White, fontSize = 20.sp)
+                    Text("%.2f×".format(java.util.Locale.ROOT, speed), color = Color.White, fontSize = 20.sp)
                     Slider(
                         value = position,
                         onValueChange = { position = it },
@@ -354,9 +356,9 @@ private fun Sheets(
                     var fadeIn by remember(clip.id) { mutableFloatStateOf(clip.fadeIn.toFloat()) }
                     var fadeOut by remember(clip.id) { mutableFloatStateOf(clip.fadeOut.toFloat()) }
                     val apply = { editor.op("fades", "id" to clip.id, "in" to fadeIn.toDouble(), "out" to fadeOut.toDouble()) }
-                    Text("Fade in: %.1f s".format(fadeIn), color = Color.White)
+                    Text("Fade in: %.1f s".format(java.util.Locale.ROOT, fadeIn), color = Color.White)
                     Slider(fadeIn, { fadeIn = it }, valueRange = 0f..longest, onValueChangeFinished = { apply() })
-                    Text("Fade out: %.1f s".format(fadeOut), color = Color.White)
+                    Text("Fade out: %.1f s".format(java.util.Locale.ROOT, fadeOut), color = Color.White)
                     Slider(fadeOut, { fadeOut = it }, valueRange = 0f..longest, onValueChangeFinished = { apply() })
                 }
                 Sheet.Text -> {

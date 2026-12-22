@@ -21,6 +21,23 @@ use editor::video_track::{
 };
 use serde_json::{Value, json};
 
+/// What the Kotlin side calls each transition.
+fn transition_name(kind: TransitionKind) -> &'static str {
+    match kind {
+        TransitionKind::Dissolve => "dissolve",
+        TransitionKind::FadeBlack => "fade",
+        TransitionKind::FadeWhite => "fade_white",
+        TransitionKind::WipeLeft => "wipe",
+        TransitionKind::WipeRight => "wipe_right",
+        TransitionKind::SlideLeft => "slide",
+        TransitionKind::SlideRight => "slide_right",
+        TransitionKind::SlideUp => "slide_up",
+        TransitionKind::SlideDown => "slide_down",
+        TransitionKind::Zoom => "zoom",
+        TransitionKind::Circle => "circle",
+    }
+}
+
 /// A background job (export, captions, model download) and how it ended.
 struct Job {
     progress: f32,
@@ -198,13 +215,8 @@ impl Session {
             }
             "transition" => {
                 self.checkpoint();
-                let kind = match text("kind").as_str() {
-                    "dissolve" => Some(TransitionKind::Dissolve),
-                    "fade" => Some(TransitionKind::FadeBlack),
-                    "wipe" => Some(TransitionKind::WipeLeft),
-                    "slide" => Some(TransitionKind::SlideLeft),
-                    _ => None,
-                };
+                let name = text("kind");
+                let kind = TransitionKind::ALL.into_iter().find(|kind| transition_name(*kind) == name);
                 let duration = command["duration"].as_f64().unwrap_or(0.6);
                 self.video.set_transition(id(), kind.map(|kind| Transition { kind, duration }));
             }
@@ -329,12 +341,7 @@ impl Session {
                     "speed": c.speed, "volume": c.volume, "fade_in": c.fade_in, "fade_out": c.fade_out,
                     "fill": c.fit == FitMode::Fill, "has_video": has_video, "has_audio": has_audio,
                     "transition": video.transition_after(c.id).map(|t| json!({
-                        "kind": match t.kind {
-                            TransitionKind::Dissolve => "dissolve",
-                            TransitionKind::FadeBlack => "fade",
-                            TransitionKind::WipeLeft => "wipe",
-                            TransitionKind::SlideLeft => "slide",
-                        },
+                        "kind": transition_name(t.kind),
                         "duration": t.duration,
                     })),
                 })
@@ -478,7 +485,18 @@ impl Session {
     /// Export progress: (fraction, finished message or error), or `None`.
     pub fn export_status(&mut self) -> Option<(f32, Option<Result<String, String>>)> {
         let (job, events) = self.export.as_mut()?;
-        while let Ok(event) = events.try_recv() {
+        loop {
+            let event = match events.try_recv() {
+                Ok(event) => event,
+                Err(flume::TryRecvError::Empty) => break,
+                // The export thread ended without a word: it crashed.
+                Err(flume::TryRecvError::Disconnected) => {
+                    if job.done.is_none() {
+                        job.done = Some(Err("the export stopped unexpectedly".into()));
+                    }
+                    break;
+                }
+            };
             match event {
                 export::ExportEvent::Progress(p) => job.progress = p,
                 export::ExportEvent::Done { encoder } => job.done = Some(Ok(encoder.to_string())),
@@ -556,6 +574,10 @@ impl Session {
                     autocaption::Event::Done(cues) => arrived = Some(Ok(cues)),
                     autocaption::Event::Failed(error) => arrived = Some(Err(error)),
                 }
+            }
+            // The worker ended without a word: it crashed.
+            if arrived.is_none() && job.done.is_none() && events.is_disconnected() && events.is_empty() {
+                arrived = Some(Err("captioning stopped unexpectedly".into()));
             }
             stage = current.to_string();
         }
