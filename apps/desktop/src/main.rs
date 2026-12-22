@@ -6,6 +6,7 @@ use gpui::{
     WindowOptions,
 };
 
+mod assets;
 mod audio;
 // The editing engine, shared with the Android app.
 use editor::{
@@ -45,7 +46,7 @@ fn main() {
     // Files opened from Finder (double-click, "Open with") arrive as URLs,
     // possibly before the window exists; the shell picks them up.
     let (opened_urls, opened_receiver) = flume::unbounded::<String>();
-    let application = Application::new();
+    let application = Application::new().with_assets(assets::Assets);
     application.on_open_urls(move |urls| {
         for url in urls {
             let _ = opened_urls.send(url);
@@ -53,8 +54,9 @@ fn main() {
     });
     editor::set_app_version(update::VERSION);
     application.run(move |cx: &mut App| {
+        assets::load_fonts(cx);
         shell::bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -62,6 +64,7 @@ fn main() {
                     ..Default::default()
                 }),
                 // Matches the Linux menu entry, for its icon and name.
+                window_min_size: Some(size(px(960.), px(600.))),
                 app_id: Some("app.opencut.OpenCut".into()),
                 window_bounds: Some(WindowBounds::Maximized(bounds)),
                 ..Default::default()

@@ -2,13 +2,17 @@ use std::path::PathBuf;
 
 use gpui::{
     App, Context, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, PathPromptOptions,
-    PromptLevel, Window, actions, deferred, div, prelude::*, px,
+    PromptLevel, SharedString, Window, actions, deferred, div, prelude::*, px,
 };
 
-use crate::components::{Button, ButtonSize, ButtonVariant};
+use crate::assets::{FONT, Icon};
+use crate::components::{
+    Button, ButtonSize, ButtonVariant, Orientation, ResizablePanelGroup, icon_view, menu, menu_item,
+    menu_line, modal, segmented,
+};
 use crate::panels::{Browser, Inspector, Preview, Timeline};
 use crate::project::Project;
-use crate::theme::ActiveTheme;
+use crate::theme::{ActiveTheme, ThemeChoice};
 
 actions!(
     opencut,
@@ -72,12 +76,18 @@ fn shortcuts() -> Vec<(String, &'static str)> {
 pub(crate) struct Shell {
     focus_handle: FocusHandle,
     project: Entity<Project>,
-    browser: Entity<Browser>,
-    preview: Entity<Preview>,
-    inspector: Entity<Inspector>,
-    timeline: Entity<Timeline>,
-    /// The recent projects menu is open.
-    recent_open: bool,
+    /// Every panel, with the dividers between them.
+    workspace: Entity<ResizablePanelGroup>,
+    /// The project menu, behind the logo, is open.
+    menu_open: bool,
+    /// The start screen: new, open, recent projects.
+    home_open: bool,
+    /// The project's generation when last seen: a new one leaves the start
+    /// screen.
+    generation: u64,
+    /// The last message shown at the bottom, and when it leaves.
+    toast: Option<SharedString>,
+    toasts: usize,
     /// The shortcuts list is open.
     shortcuts_open: bool,
     /// The update banner was dismissed for this run.
@@ -120,6 +130,19 @@ pub(crate) fn path_from_url(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
+fn project_label(path: &std::path::Path) -> String {
+    path.file_stem().map_or(path.display().to_string(), |stem| stem.to_string_lossy().into_owned())
+}
+
+/// "Ctrl+S", or "⌘S" on a Mac.
+pub(crate) fn with_command(key: &str) -> SharedString {
+    if cfg!(target_os = "macos") {
+        format!("⌘{}", key.replace("Shift+", "⇧")).into()
+    } else {
+        format!("Ctrl+{key}").into()
+    }
+}
+
 impl Shell {
     pub(crate) fn new(
         opened_urls: flume::Receiver<String>,
@@ -135,6 +158,7 @@ impl Shell {
             .collect();
         let (projects, media): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|path| is_project(path));
+        let started_with_files = !projects.is_empty() || !media.is_empty();
         let project = cx.new(|cx| {
             let mut project = Project::new();
             project.start_background_tasks(cx);
@@ -151,7 +175,7 @@ impl Shell {
 
         // macOS hands double-clicked files over as URLs, even at launch.
         let receiving = project.clone();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             while let Ok(url) = opened_urls.recv_async().await {
                 let Some(path) = path_from_url(&url) else {
                     continue;
@@ -163,6 +187,7 @@ impl Shell {
                         project.import(vec![path], cx);
                     }
                 });
+                let _ = this.update(cx, |this, cx| this.leave_home(cx));
             }
         })
         .detach();
@@ -170,17 +195,74 @@ impl Shell {
         // Unsaved work from last time (a crash, or closed without saving).
         cx.defer_in(window, |this: &mut Self, window, cx| this.offer_recovery(window, cx));
 
+        cx.observe(&project, Self::show_status).detach();
+
+        let browser = cx.new(|cx| Browser::new(project.clone(), cx));
+        let preview = cx.new(|cx| Preview::new(project.clone(), focus_handle.clone(), cx));
+        let inspector = cx.new(|cx| Inspector::new(project.clone(), cx));
+        let timeline = cx.new(|cx| Timeline::new(project.clone(), focus_handle.clone(), cx));
+        let right = cx.new(|_| {
+            ResizablePanelGroup::new(Orientation::Horizontal, preview, inspector)
+                .minimum_fraction(0.25)
+                .initial_fraction(0.68)
+        });
+        let top = cx.new(|_| {
+            ResizablePanelGroup::new(Orientation::Horizontal, browser, right)
+                .minimum_fraction(0.2)
+                .initial_fraction(0.27)
+        });
+        let workspace = cx.new(|_| {
+            ResizablePanelGroup::new(Orientation::Vertical, top, timeline)
+                .minimum_fraction(0.25)
+                .initial_fraction(0.6)
+        });
+
         Self {
-            browser: cx.new(|cx| Browser::new(project.clone(), cx)),
-            preview: cx.new(|cx| Preview::new(project.clone(), focus_handle.clone(), cx)),
-            inspector: cx.new(|cx| Inspector::new(project.clone(), cx)),
-            timeline: cx.new(|cx| Timeline::new(project.clone(), focus_handle.clone(), cx)),
+            workspace,
+            home_open: !started_with_files,
+            generation: project.read(cx).generation(),
             project,
             focus_handle,
-            recent_open: false,
+            menu_open: false,
+            toast: None,
+            toasts: 0,
             shortcuts_open: false,
             update_dismissed: false,
         }
+    }
+
+    /// Shows what the project last reported for a few seconds.
+    fn show_status(&mut self, project: Entity<Project>, cx: &mut Context<Self>) {
+        let generation = project.read(cx).generation();
+        if generation != self.generation {
+            self.generation = generation;
+            self.home_open = false;
+        }
+        let status = project.read(cx).status.clone();
+        if status == self.toast {
+            return;
+        }
+        self.toast = status;
+        self.toasts += 1;
+        let shown = self.toasts;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toasts == shown && this.toast.is_some() {
+                    this.toast = None;
+                    // So the same message can be shown again.
+                    this.project.update(cx, |project, _| project.status = None);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn leave_home(&mut self, cx: &mut Context<Self>) {
+        self.home_open = false;
+        cx.notify();
     }
 
     fn offer_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,6 +280,7 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| match answer.await {
             Ok(0) => {
                 let _ = project.update(cx, |project, cx| project.recover_autosave(leftover, cx));
+                let _ = this.update(cx, |this, cx| this.leave_home(cx));
             }
             // Then the one before it, if several sessions left theirs.
             Ok(1) if std::fs::remove_file(leftover).is_ok() => {
@@ -271,7 +354,8 @@ impl Shell {
     }
 
     fn open_recent(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.recent_open = false;
+        self.menu_open = false;
+        self.home_open = false;
         self.after_saving_changes(window, cx, move |project, cx| project.open_file(path, cx));
     }
 
@@ -281,48 +365,37 @@ impl Shell {
         let rows = shortcuts().into_iter().map(|(keys, action)| {
             div()
                 .flex()
+                .items_center()
                 .justify_between()
                 .gap_4()
-                .text_sm()
+                .w(px(300.))
+                .h(px(28.))
+                .text_xs()
                 .child(div().text_color(colors.muted_foreground).child(action))
-                .child(div().font_weight(FontWeight::MEDIUM).child(keys))
-        });
-        deferred(
-            div()
-                .id("shortcuts-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::black().opacity(0.45))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.shortcuts_open = false;
-                        cx.notify();
-                    }),
-                )
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .w(px(400.))
-                        .p_5()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.popover)
-                        .text_color(colors.popover_foreground)
-                        .shadow_lg()
-                        .child(div().text_lg().font_weight(FontWeight::BOLD).child("Keyboard shortcuts"))
-                        .children(rows),
-                ),
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(colors.secondary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(keys),
+                )
+        });
+        let shell = cx.entity();
+        modal(
+            "shortcuts-backdrop",
+            680.,
+            "Keyboard shortcuts",
+            div().flex().flex_wrap().justify_between().gap_x_6().children(rows),
+            window,
+            move |_, cx| {
+                shell.update(cx, |this, cx| {
+                    this.shortcuts_open = false;
+                    cx.notify();
+                })
+            },
         )
-        .with_priority(2)
-        .into_any_element()
     }
 
     /// Files dropped on the window: a project opens, media are imported.
@@ -332,6 +405,7 @@ impl Shell {
         }
         let paths = paths.to_vec();
         if !paths.is_empty() {
+            self.leave_home(cx);
             self.with_project(cx, |project, cx| project.import(paths, cx));
         }
     }
@@ -387,29 +461,23 @@ impl Shell {
                 .on_click(set(Box::new(move |o| o.quality = quality)))
         }));
 
-        let card = div()
-            .id("export-dialog")
+        let content = div()
             .flex()
             .flex_col()
             .gap_4()
-            .w(px(440.))
-            .p_5()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.popover)
-            .text_color(colors.popover_foreground)
-            .shadow_lg()
-            // Clicks inside don't close it.
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().text_lg().font_weight(FontWeight::BOLD).child("Export"))
             .child(row("Resolution", resolutions.into_any_element()))
             .child(row("Frame rate", rates.into_any_element()))
             .child(row("Quality", qualities.into_any_element()))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .bg(colors.background)
                     .text_xs()
-                    .text_color(colors.muted_foreground)
+                    .child(icon_view(Icon::Info, 14., colors.muted_foreground))
                     .child(format!(
                         "{} × {} · {} fps · MP4 (H.264 + AAC) · about {:.0} MB",
                         settings.width,
@@ -422,50 +490,202 @@ impl Shell {
                 div().text_xs().text_color(colors.muted_foreground).child(notice)
             }))
             .child(
+                Button::new("export-go", "Choose where to save")
+                    .with_icon(Icon::Upload)
+                    .size(ButtonSize::Large)
+                    .full_width()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.with_project(cx, |project, cx| project.export(cx))
+                    })),
+            );
+        let project = self.project.clone();
+        modal("export-backdrop", 460., "Export", content, window, move |_, cx| {
+            project.update(cx, |project, cx| {
+                project.export_dialog = false;
+                cx.notify();
+            })
+        })
+    }
+
+    /// The project menu, under the logo.
+    fn project_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let colors = window.theme().colors;
+        let recent = crate::paths::recent_projects().into_iter().take(6).enumerate().map(|(index, path)| {
+            let label = project_label(&path);
+            menu_item(("recent", index), Some(Icon::Film), label, None, window)
+                .on_click(cx.listener(move |this, _, window, cx| this.open_recent(path.clone(), window, cx)))
+        });
+        let recent: Vec<_> = recent.collect();
+        let choice = ThemeChoice::ALL.iter().position(|choice| *choice == ThemeChoice::current());
+        let shell = cx.entity();
+        deferred(
+            menu(window)
+                .top(px(40.))
+                .left(px(8.))
+                .w(px(280.))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu_open = false;
+                    cx.notify();
+                }))
+                .child(menu_item("menu-new", Some(Icon::FilePlus2), "New project", Some(with_command("N")), window)
+                    .on_click(cx.listener(|this, _, window, cx| this.new_project(window, cx))))
+                .child(menu_item("menu-open", Some(Icon::FolderOpen), "Open…", Some(with_command("O")), window)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.menu_open = false;
+                        this.open_dialog(window, cx)
+                    })))
+                .child(menu_item("menu-save", Some(Icon::Save), "Save", Some(with_command("S")), window)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.with_project(cx, |project, cx| project.save(cx))
+                    })))
+                .child(menu_item("menu-save-as", None, "Save as…", Some(with_command("Shift+S")), window)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.with_project(cx, |project, cx| project.save_as(cx))
+                    })))
+                .child(menu_line(window))
+                .when(!recent.is_empty(), |this| {
+                    this.child(div().px_2().py_1().text_xs().text_color(colors.muted_foreground).child("Recent"))
+                        .children(recent)
+                        .child(menu_line(window))
+                })
+                .child(menu_item("menu-home", Some(Icon::LayoutGrid), "Start screen", None, window)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.home_open = true;
+                        cx.notify();
+                    })))
+                .child(menu_item("menu-keys", Some(Icon::Keyboard), "Keyboard shortcuts", Some("?".into()), window)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.shortcuts_open = true;
+                        cx.notify();
+                    })))
+                .child(menu_line(window))
+                .child(div().p_1().child(segmented(
+                    "theme",
+                    &["Dark".into(), "Light".into(), "System".into()],
+                    choice,
+                    window,
+                    move |index, window, cx| {
+                        ThemeChoice::ALL[index].set();
+                        shell.update(cx, |_, cx| cx.notify());
+                        window.refresh();
+                    },
+                )))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(format!("OpenCut {}", crate::update::VERSION)),
+                ),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.leave_home(cx);
+        self.after_saving_changes(window, cx, |project, cx| project.new_project(cx));
+    }
+
+    /// The first thing one sees: start something, or go on with something.
+    fn home(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let colors = window.theme().colors;
+        let recent: Vec<_> = crate::paths::recent_projects()
+            .into_iter()
+            .take(8)
+            .enumerate()
+            .map(|(index, path)| {
+                let folder = path.parent().map(|folder| folder.display().to_string()).unwrap_or_default();
+                let label = project_label(&path);
+                div()
+                    .id(("home-recent", index))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w(px(300.))
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(colors.card)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.accent))
+                    .child(icon_view(Icon::Film, 20., colors.muted_foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(label))
+                            .child(div().text_xs().text_color(colors.muted_foreground).truncate().child(folder)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_recent(path.clone(), window, cx)))
+            })
+            .collect();
+        let tile = |id: &'static str, icon: Icon, title: &'static str, hint: &'static str, main: bool| {
+            let (background, text, soft) = if main {
+                (colors.primary, colors.primary_foreground, colors.primary_foreground.opacity(0.75))
+            } else {
+                (colors.card, colors.foreground, colors.muted_foreground)
+            };
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .justify_between()
+                .w(px(300.))
+                .h(px(132.))
+                .p_4()
+                .rounded(px(10.))
+                .bg(background)
+                .text_color(text)
+                .cursor_pointer()
+                .hover(move |style| style.bg(if main { background.opacity(0.88) } else { colors.accent }))
+                .child(icon_view(icon, 24., text))
+                .child(
+                    div()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_xs().text_color(soft).child(hint)),
+                )
+        };
+        div()
+            .id("home")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(72.))
+            .pb_8()
+            .child(
                 div()
                     .flex()
-                    .justify_end()
-                    .gap_2()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(616.))
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child("What are you making today?"))
                     .child(
-                        Button::new("export-cancel", "Cancel")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.with_project(cx, |project, cx| {
-                                    project.export_dialog = false;
-                                    cx.notify();
-                                })
-                            })),
+                        div()
+                            .flex()
+                            .gap_4()
+                            .child(
+                                tile("home-new", Icon::Plus, "New project", "Or drop your videos anywhere here", true)
+                                    .on_click(cx.listener(|this, _, window, cx| this.new_project(window, cx))),
+                            )
+                            .child(
+                                tile("home-open", Icon::FolderOpen, "Open project", "A saved .opencut file", false)
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_dialog(window, cx))),
+                            ),
                     )
-                    .child(
-                        Button::new("export-go", "Export…").on_click(cx.listener(|this, _, _, cx| {
-                            this.with_project(cx, |project, cx| project.export(cx))
-                        })),
-                    ),
-            );
-
-        deferred(
-            div()
-                .id("export-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::black().opacity(0.45))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.with_project(cx, |project, cx| {
-                            project.export_dialog = false;
-                            cx.notify();
-                        })
+                    .when(!recent.is_empty(), |this| {
+                        this.child(div().mt_4().text_sm().font_weight(FontWeight::MEDIUM).child("Recent"))
+                            .child(div().flex().flex_wrap().gap_4().children(recent))
                     }),
-                )
-                .child(card),
-        )
-        .with_priority(2)
-        .into_any_element()
+            )
+            .into_any_element()
     }
 
     fn top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -473,59 +693,15 @@ impl Shell {
         let colors = theme.colors;
         let project = self.project.read(cx);
         let dirty = project.is_dirty();
+        let saved = project.file.is_some();
         let name = project.name();
+        let empty = project.duration() <= 0.0;
+        let (can_undo, can_redo) = (project.can_undo(), project.can_redo());
+        let exporting = project.export_progress();
+        let exported = project.exported.clone();
         let update = (!self.update_dismissed).then(|| project.update.clone()).flatten();
-        let recent = if self.recent_open { crate::paths::recent_projects() } else { Vec::new() };
-
-        let title = format!("{name}{} — OpenCut", if dirty { " •" } else { "" });
-        window.set_window_title(&title);
-
-        let recent_menu = self.recent_open.then(|| {
-            let items: Vec<_> = recent
-                .into_iter()
-                .enumerate()
-                .map(|(index, path)| {
-                    let label = path
-                        .file_stem()
-                        .map_or(path.display().to_string(), |stem| stem.to_string_lossy().into_owned());
-                    let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                    div()
-                        .id(("recent", index))
-                        .flex()
-                        .flex_col()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors.muted))
-                        .child(div().text_sm().child(label))
-                        .child(div().text_xs().text_color(colors.muted_foreground).truncate().child(folder))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_recent(path.clone(), window, cx)
-                        }))
-                })
-                .collect();
-            let empty = items.is_empty();
-            deferred(
-                div()
-                    .absolute()
-                    .top(px(34.))
-                    .left(px(180.))
-                    .w(px(320.))
-                    .p_1()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.popover)
-                    .text_color(colors.popover_foreground)
-                    .shadow_lg()
-                    .when(empty, |this| {
-                        this.child(div().p_2().text_xs().text_color(colors.muted_foreground).child("No recent projects"))
-                    })
-                    .children(items),
-            )
-            .with_priority(1)
-        });
+        window.set_window_title(&format!("{name}{} — OpenCut", if dirty { " •" } else { "" }));
+        let open_menu = self.menu_open.then(|| self.project_menu(window, cx));
 
         div()
             .relative()
@@ -533,98 +709,112 @@ impl Shell {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(36.))
+            .h(px(46.))
             .px_2()
-            .border_b_1()
-            .border_color(colors.border)
-            .bg(colors.card)
-            .child(div().font_weight(FontWeight::BOLD).text_sm().mr_2().child("OpenCut"))
             .child(
-                Button::new("new-project", "New")
-                    .size(ButtonSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.after_saving_changes(window, cx, |project, cx| project.new_project(cx))
-                    })),
-            )
-            .child(
-                Button::new("open-project", "Open")
-                    .size(ButtonSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_dialog(window, cx))),
-            )
-            .child(
-                Button::new("recent-projects", "Recent ▾")
-                    .size(ButtonSize::Small)
+                Button::new("project-menu", "OpenCut")
+                    .with_icon(Icon::ChevronDown)
                     .variant(ButtonVariant::Ghost)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.recent_open = !this.recent_open;
+                        this.menu_open = !this.menu_open;
                         cx.notify();
                     })),
             )
             .child(
-                Button::new("save-project", "Save")
-                    .size(ButtonSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.with_project(cx, |project, cx| project.save(cx))
-                    })),
+                Button::icon("undo", Icon::Undo2, "Undo")
+                    .keys(with_command("Z"))
+                    .disabled(!can_undo)
+                    .on_click(cx.listener(|this, _, _, cx| this.with_project(cx, |project, cx| project.undo(cx)))),
+            )
+            .child(
+                Button::icon("redo", Icon::Redo2, "Redo")
+                    .keys(with_command("Shift+Z"))
+                    .disabled(!can_redo)
+                    .on_click(cx.listener(|this, _, _, cx| this.with_project(cx, |project, cx| project.redo(cx)))),
             )
             .child(
                 div()
                     .flex_1()
                     .flex()
+                    .items_center()
                     .justify_center()
+                    .gap_2()
                     .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(format!("{name}{}", if dirty { " •" } else { "" })),
+                    .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(match (dirty, saved) {
+                                (true, _) => "Not saved",
+                                (false, true) => "Saved",
+                                (false, false) => "",
+                            }),
+                    ),
             )
             .when_some(update, |this, update| {
                 let url = update.url.clone();
                 this.child(
+                    Button::new("download-update", format!("Get version {}", update.version))
+                        .with_icon(Icon::Download)
+                        .size(ButtonSize::Small)
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .child(
+                    Button::icon("dismiss-update", Icon::X, "Not now").size(ButtonSize::IconSmall).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.update_dismissed = true;
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .when_some(exported.filter(|_| exporting.is_none()), |this, path| {
+                this.child(
+                    Button::new("show-export", "Show file")
+                        .with_icon(Icon::Folder)
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                )
+            })
+            .map(|this| match exporting {
+                Some(done) => this.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
+                        .gap_2()
+                        .pl_3()
                         .rounded(theme.radius)
-                        .bg(colors.primary.opacity(0.12))
+                        .bg(colors.card)
                         .text_xs()
-                        .child(format!("OpenCut {} is available", update.version))
+                        .child(format!("Exporting {:.0}%", done * 100.0))
                         .child(
-                            Button::new("download-update", "Download")
-                                .size(ButtonSize::XSmall)
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                            div().w(px(120.)).h(px(4.)).rounded_full().bg(colors.input).child(
+                                div().h_full().rounded_full().bg(colors.primary).w(gpui::relative(done.clamp(0.0, 1.0))),
+                            ),
                         )
-                        .child(
-                            Button::new("dismiss-update", "×")
-                                .size(ButtonSize::IconXSmall)
-                                .variant(ButtonVariant::Ghost)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_dismissed = true;
-                                    cx.notify();
-                                })),
-                        ),
-                )
+                        .child(Button::icon("cancel-export", Icon::X, "Stop exporting").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.with_project(cx, |project, cx| project.cancel_export(cx))
+                            }),
+                        )),
+                ),
+                None => this.child(
+                    Button::new("export", "Export")
+                        .with_icon(Icon::Upload)
+                        .disabled(empty)
+                        .tooltip("Export the video")
+                        .keys(with_command("E"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.with_project(cx, |project, cx| {
+                                project.export_dialog = true;
+                                cx.notify();
+                            })
+                        })),
+                ),
             })
-            .child(
-                Button::new("shortcuts", "?")
-                    .size(ButtonSize::IconSmall)
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.shortcuts_open = true;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .ml_2()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(format!("v{}", crate::update::VERSION)),
-            )
-            .when_some(recent_menu, |this, menu| this.child(menu))
+            .when_some(open_menu, |this, menu| this.child(menu))
             .into_any_element()
     }
 
@@ -641,6 +831,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
         let top_bar = self.top_bar(window, cx);
+        let home = self.home_open.then(|| self.home(window, cx));
         let export_dialog = self
             .project
             .read(cx)
@@ -652,7 +843,7 @@ impl Render for Shell {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &NewProject, window, cx| {
-                this.after_saving_changes(window, cx, |project, cx| project.new_project(cx))
+                this.new_project(window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenProject, window, cx| this.open_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &SaveProject, _, cx| {
@@ -765,6 +956,11 @@ impl Render for Shell {
                         this.with_project(cx, |project, cx| project.seek(project.playhead + step, cx));
                         true
                     }
+                    "?" | "/" => {
+                        this.shortcuts_open = true;
+                        cx.notify();
+                        true
+                    }
                     _ => false,
                 };
                 if handled {
@@ -774,21 +970,32 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .size_full()
-            .bg(colors.background)
+            .font_family(FONT)
+            .bg(colors.gutter)
             .text_color(colors.foreground)
             .relative()
             .child(top_bar)
-            .child(
-                div()
-                    .flex()
-                    .h_2_3()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(self.browser.clone())
-                    .child(self.preview.clone())
-                    .child(self.inspector.clone()),
-            )
-            .child(self.timeline.clone())
+            .child(match home {
+                Some(home) => home,
+                None => div().flex_1().min_h_0().px_1p5().pb_1p5().child(self.workspace.clone()).into_any_element(),
+            })
+            .when_some(self.toast.clone(), |this, text| {
+                this.child(
+                    div().absolute().bottom(px(18.)).left_0().w_full().flex().justify_center().child(
+                        div()
+                            .max_w(px(640.))
+                            .px_4()
+                            .py_2()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.popover)
+                            .text_xs()
+                            .shadow_lg()
+                            .child(text),
+                    ),
+                )
+            })
             .when_some(export_dialog, |this, dialog| this.child(dialog))
             .when_some(shortcuts, |this, dialog| this.child(dialog))
     }

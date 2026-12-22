@@ -1,8 +1,10 @@
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, IntoElement, MouseButton, RenderOnce, SharedString,
+    App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, MouseButton, RenderOnce, SharedString,
     Window, div, prelude::*, px, transparent_black,
 };
 
+use super::{Tooltip, icon_view};
+use crate::assets::Icon;
 use crate::theme::ActiveTheme;
 
 #[allow(dead_code)]
@@ -33,17 +35,18 @@ pub(crate) enum ButtonSize {
 impl ButtonSize {
     fn height(self) -> f32 {
         match self {
-            Self::XSmall | Self::IconXSmall => 20.0,
-            Self::Small | Self::IconSmall => 24.0,
-            Self::Default | Self::Icon => 28.0,
-            Self::Large | Self::IconLarge => 32.0,
+            Self::XSmall | Self::IconXSmall => 22.0,
+            Self::Small | Self::IconSmall => 26.0,
+            Self::Default | Self::Icon => 30.0,
+            Self::Large | Self::IconLarge => 36.0,
         }
     }
 
     fn horizontal_padding(self) -> f32 {
         match self {
-            Self::XSmall | Self::Small | Self::Default => 8.0,
-            Self::Large => 10.0,
+            Self::XSmall => 8.0,
+            Self::Small | Self::Default => 10.0,
+            Self::Large => 16.0,
             Self::Icon | Self::IconXSmall | Self::IconSmall | Self::IconLarge => 0.0,
         }
     }
@@ -62,6 +65,10 @@ type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 pub(crate) struct Button {
     id: ElementId,
     label: SharedString,
+    icon: Option<Icon>,
+    icon_color: Option<Hsla>,
+    tooltip: Option<(SharedString, Option<SharedString>)>,
+    selected: bool,
     variant: ButtonVariant,
     size: ButtonSize,
     disabled: bool,
@@ -74,12 +81,57 @@ impl Button {
         Self {
             id: id.into(),
             label: label.into(),
+            icon: None,
+            icon_color: None,
+            tooltip: None,
+            selected: false,
             variant: ButtonVariant::default(),
             size: ButtonSize::default(),
             disabled: false,
             full_width: false,
             on_click: None,
         }
+    }
+
+    /// A button that is only an icon; `name` says what it does on hover.
+    pub(crate) fn icon(id: impl Into<ElementId>, icon: Icon, name: impl Into<SharedString>) -> Self {
+        Self::new(id, "")
+            .with_icon(icon)
+            .tooltip(name)
+            .size(ButtonSize::Icon)
+            .variant(ButtonVariant::Ghost)
+    }
+
+    /// Puts an icon before the label.
+    pub(crate) fn with_icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn icon_color(mut self, color: Hsla) -> Self {
+        self.icon_color = Some(color);
+        self
+    }
+
+    pub(crate) fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some((text.into(), None));
+        self
+    }
+
+    /// The keys that do the same, shown in the tooltip.
+    pub(crate) fn keys(mut self, keys: impl Into<SharedString>) -> Self {
+        if let Some((_, shown)) = &mut self.tooltip {
+            *shown = Some(keys.into());
+        }
+        self
+    }
+
+    /// Stays lit, for something that is on.
+    #[allow(dead_code)]
+    pub(crate) fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
     }
 
     pub(crate) fn variant(mut self, variant: ButtonVariant) -> Self {
@@ -164,6 +216,16 @@ impl RenderOnce for Button {
             ),
         };
 
+        let (background, foreground, hover) = if self.selected {
+            (colors.primary.opacity(0.18), colors.primary, colors.primary.opacity(0.26))
+        } else {
+            (background, foreground, hover)
+        };
+        let icon_size = match self.size {
+            ButtonSize::XSmall | ButtonSize::IconXSmall => 12.0,
+            ButtonSize::Large | ButtonSize::IconLarge => 18.0,
+            _ => 15.0,
+        };
         let height = px(self.size.height());
         let mut button = div()
             .id(self.id)
@@ -187,7 +249,14 @@ impl RenderOnce for Button {
             .whitespace_nowrap()
             .tab_index(0)
             .focus(|style| style.border_color(colors.ring))
-            .child(self.label);
+            .gap(px(6.0))
+            .when_some(self.icon, |this, icon| {
+                this.child(icon_view(icon, icon_size, self.icon_color.unwrap_or(foreground)))
+            })
+            .when(!self.label.is_empty(), |this| this.child(self.label));
+        if let Some((text, keys)) = self.tooltip {
+            button = button.tooltip(move |_, cx| Tooltip::view(text.clone(), keys.clone(), cx));
+        }
 
         if self.disabled {
             button = button.opacity(0.5).cursor_not_allowed();

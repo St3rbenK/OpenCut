@@ -751,10 +751,9 @@ impl Render for Browser {
         div()
             .flex()
             .flex_col()
-            .w_1_4()
-            .h_full()
-            .border_r_1()
-            .border_color(colors.sidebar_border)
+            .size_full()
+            .rounded(gpui::px(8.))
+            .overflow_hidden()
             .bg(colors.sidebar)
             .text_color(colors.sidebar_foreground)
             .child(

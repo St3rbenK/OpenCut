@@ -482,11 +482,9 @@ impl Render for Inspector {
             .flex_col()
             .gap_3()
             .p_3()
-            .w_1_4()
-            .h_full()
+            .size_full()
+            .rounded(px(8.))
             .overflow_y_scroll()
-            .border_l_1()
-            .border_color(colors.border)
             .bg(colors.card)
             .text_color(colors.card_foreground);
 
