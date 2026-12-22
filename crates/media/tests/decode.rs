@@ -54,6 +54,20 @@ fn frames_follow_time_forward_and_backward() {
 }
 
 #[test]
+fn playing_backward_shows_the_same_frames() {
+    let mut forward = media::VideoDecoder::open(&fixture(), 80, 80).unwrap();
+    let mut backward = media::VideoDecoder::open(&fixture(), 80, 80).unwrap().with_backward();
+    let steps = (0..90).rev().chain([20, 40, 41, 89, 3, 0]);
+    for time in steps.map(|step| step as f64 / 30.0) {
+        let (a, b) = (forward.frame_at(time).unwrap().unwrap(), backward.frame_at(time).unwrap().unwrap());
+        assert_eq!(a.time, b.time, "at {time}");
+        assert!(a.bgra == b.bgra, "at {time}");
+    }
+    // Past the end, the last frame stays.
+    assert_eq!(color(&backward.frame_at(9.0).unwrap().unwrap()), 'b');
+}
+
+#[test]
 fn audio_decodes_from_any_time() {
     let rate = 48_000;
     let mut decoder = media::AudioDecoder::open(&fixture(), rate).unwrap();

@@ -296,6 +296,11 @@ fn download(
 
 /// The timeline's sound as whisper wants it: mono, 16 kHz.
 fn timeline_audio(plan: Vec<AudioSource>, duration: f64, cancel: &AtomicBool) -> Result<Vec<f32>, String> {
+    // A robot is harder to understand than the person behind it.
+    let plan = plan
+        .into_iter()
+        .map(|source| AudioSource { sound: source.sound.plain_speech(), ..source })
+        .collect();
     let mut track = TrackAudio::new(plan, SAMPLE_RATE);
     let mut mono = Vec::with_capacity((duration * SAMPLE_RATE as f64) as usize + SAMPLE_RATE as usize);
     while let Some(chunk) = track.next_chunk() {
@@ -410,6 +415,7 @@ mod tests {
             clip_offset: 0.0,
             clip_length: duration,
             duck: false,
+            sound: Default::default(),
         }];
         let events = spawn(
             plan,

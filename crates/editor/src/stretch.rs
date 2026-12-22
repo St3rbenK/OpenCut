@@ -66,7 +66,7 @@ impl Stretch {
 
     /// Lays down every window the buffered input allows, into `out`.
     pub fn pull(&mut self, out: &mut Vec<f32>) {
-        while self.ideal as usize + self.tolerance + self.window <= self.frames() {
+        while self.ideal.round() as usize + self.tolerance + self.window <= self.frames() {
             self.step(out);
         }
         self.trim();
@@ -114,19 +114,20 @@ impl Stretch {
     /// The window start near `ideal` that best continues the waveform that
     /// would have followed at `natural`.
     fn best_match(&self, ideal: usize, natural: usize) -> usize {
-        let mono = |frame: usize| self.input[frame * 2] + self.input[frame * 2 + 1];
+        let mono = |from: usize| {
+            let pairs = self.input[from * 2..(from + self.hop) * 2].chunks_exact(2);
+            pairs.step_by(CORRELATION_STEP).map(|pair| pair[0] + pair[1])
+        };
+        let wanted: Vec<f32> = mono(natural).collect();
         let from = ideal.saturating_sub(self.tolerance);
         let to = ideal + self.tolerance;
         let mut best = (f32::MIN, ideal);
         for candidate in from..=to {
             let mut score = 0.0;
             let mut energy = 1e-9;
-            let mut n = 0;
-            while n < self.hop {
-                let a = mono(candidate + n);
-                score += a * mono(natural + n);
+            for (a, b) in mono(candidate).zip(&wanted) {
+                score += a * b;
                 energy += a * a;
-                n += CORRELATION_STEP;
             }
             let normalized = score / energy.sqrt();
             if normalized > best.0 {
@@ -198,6 +199,20 @@ mod tests {
             let heard = pitch(&out);
             assert!((heard - 440.0).abs() < 15.0, "{speed}×: pitch {heard:.0} Hz");
         }
+    }
+
+    /// Noise slowed so that its best match is the very last place looked
+    /// at, arriving one frame at a time: nothing past the input is read.
+    #[test]
+    fn the_furthest_match_stays_inside_the_input() {
+        let mut stretch = Stretch::new(0.49958, RATE);
+        let (mut seed, mut out) = (1u32, Vec::new());
+        for _ in 0..RATE / 4 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            stretch.push(&[(seed >> 16) as f32 / 65_536.0 - 0.5; 2]);
+            stretch.pull(&mut out);
+        }
+        assert!(!out.is_empty());
     }
 
     #[test]

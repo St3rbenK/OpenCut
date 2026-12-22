@@ -3,7 +3,7 @@
 //! [`probe`] reads what a file holds, [`VideoDecoder`] gives the frame
 //! shown at any time (decoding forward while playing, seeking otherwise),
 //! [`AudioDecoder`] gives interleaved stereo `f32` samples from any time,
-//! and [`Encoder`] writes an MP4 back out.
+//! and [`Encoder`] writes an MP4 (or just its sound) back out.
 
 use std::path::Path;
 use std::sync::Once;
@@ -12,11 +12,13 @@ use ffmpeg_next as ffmpeg;
 
 mod audio;
 mod encode;
+mod gif;
 mod still;
 mod video;
 
 pub use audio::AudioDecoder;
-pub use encode::{EncodeSettings, Encoder};
+pub use encode::{EncodeSettings, Encoder, Streams, VideoCodec, hevc_available};
+pub use gif::GifEncoder;
 #[cfg(target_os = "linux")]
 pub use encode::set_openh264;
 pub use still::{STILL_DURATION, is_still};
@@ -111,6 +113,13 @@ pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
         has_audio,
         still: false,
     })
+}
+
+/// Saves one tightly packed BGRA frame as an opaque PNG.
+pub fn save_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<(), String> {
+    let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    image::save_buffer_with_format(path, &rgb, width, height, image::ColorType::Rgb8, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())
 }
 
 /// The loudness outline of a file's sound: the peak level (0..1) of each

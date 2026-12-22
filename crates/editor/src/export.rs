@@ -1,16 +1,18 @@
-//! Renders the timeline to an MP4: each frame is the video under it (fit
-//! and centered on black) with its captions drawn on top, and the sound is
-//! the video track's audio, as playback hears it.
+//! Renders the timeline (or a stretch of it) to an MP4: each frame is the
+//! video under it (fit and centered on black) with its captions drawn on
+//! top, and the sound is the video track's audio, as playback hears it.
+//! Also to a GIF, one picture, or the sound alone.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use media::{EncodeSettings, Encoder};
+use media::{EncodeSettings, Encoder, GifEncoder, Streams, VideoCodec};
 
 use crate::mixer::TrackAudio;
 use crate::caption_render::CaptionPainter;
 use crate::captions::CaptionTrack;
+use crate::record::WavWriter;
 use crate::render::Decoders;
 use crate::video_track::VideoTrack;
 
@@ -99,6 +101,174 @@ impl Default for ExportOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportFormat {
+    #[default]
+    Mp4,
+    /// Smaller files at the same quality, where the system can write them.
+    Hevc,
+    M4a,
+    Wav,
+    Gif,
+    /// One frame.
+    Png,
+}
+
+impl ExportFormat {
+    pub const ALL: [Self; 6] = [Self::Mp4, Self::Hevc, Self::M4a, Self::Wav, Self::Gif, Self::Png];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4 (H.264)",
+            Self::Hevc => "MP4 (HEVC)",
+            Self::M4a => "Audio only (M4A)",
+            Self::Wav => "Audio only (WAV)",
+            Self::Gif => "GIF",
+            Self::Png => "Current frame (PNG)",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 | Self::Hevc => "mp4",
+            Self::M4a => "m4a",
+            Self::Wav => "wav",
+            Self::Gif => "gif",
+            Self::Png => "png",
+        }
+    }
+
+    /// Whether this computer can write it. The first call for HEVC tries
+    /// the encoder, which may take a moment.
+    pub fn is_available(self) -> bool {
+        self != Self::Hevc || media::hevc_available()
+    }
+
+    pub fn has_sound(self) -> bool {
+        !matches!(self, Self::Gif | Self::Png)
+    }
+
+    pub fn has_picture(self) -> bool {
+        !matches!(self, Self::M4a | Self::Wav)
+    }
+}
+
+/// The longer side of a GIF: they get huge fast.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GifSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl GifSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small (320 px)",
+            Self::Medium => "Medium (480 px)",
+            Self::Large => "Large (640 px)",
+        }
+    }
+
+    fn long_side(self) -> u32 {
+        match self {
+            Self::Small => 320,
+            Self::Medium => 480,
+            Self::Large => 640,
+        }
+    }
+}
+
+pub const GIF_FRAME_RATES: [u32; 3] = [10, 15, 20];
+/// Video bit rates offered, in bits per second; `None` follows the quality.
+pub const VIDEO_BIT_RATES: [Option<u32>; 7] = [
+    None,
+    Some(4_000_000),
+    Some(8_000_000),
+    Some(12_000_000),
+    Some(20_000_000),
+    Some(40_000_000),
+    Some(80_000_000),
+];
+/// M4A and MP4 sound, in bits per second.
+pub const AUDIO_BIT_RATES: [u32; 4] = [128_000, 192_000, 256_000, 320_000];
+
+/// What kind of file to write, and how much of the timeline. The default is
+/// what `spawn` does: all of it, as an MP4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutputOptions {
+    pub format: ExportFormat,
+    /// Timeline seconds, start and end; `None` is everything. A PNG is the
+    /// frame at the start.
+    pub range: Option<(f64, f64)>,
+    /// MP4 only: `None` follows `ExportOptions::quality`.
+    pub video_bit_rate: Option<u32>,
+    pub audio_bit_rate: u32,
+    pub gif_size: GifSize,
+    pub gif_frame_rate: u32,
+}
+
+impl Default for OutputOptions {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Mp4,
+            range: None,
+            video_bit_rate: None,
+            audio_bit_rate: AUDIO_BIT_RATE as u32,
+            gif_size: GifSize::Medium,
+            gif_frame_rate: 15,
+        }
+    }
+}
+
+impl OutputOptions {
+    /// The stretch exported of a timeline this long: (start, end).
+    pub fn span(&self, duration: f64) -> (f64, f64) {
+        let (start, end) = self.range.unwrap_or((0.0, duration));
+        let start = start.clamp(0.0, duration.max(0.0));
+        (start, end.clamp(start, duration.max(0.0)))
+    }
+
+    /// What the video encoder is asked for: HEVC needs about 60 % of the
+    /// bits for the same quality.
+    fn bit_rate(&self, settings: &EncodeSettings) -> f64 {
+        let pixels = settings.width as f64 * settings.height as f64 * settings.frame_rate as f64;
+        let share = if self.format == ExportFormat::Hevc { 0.6 } else { 1.0 };
+        self.video_bit_rate
+            .map_or(pixels * settings.bits_per_pixel as f64 * share, f64::from)
+    }
+}
+
+/// Like `estimated_size`, for any kind of file and stretch of the timeline.
+/// `duration` is the whole timeline's. GIF and PNG depend a lot on the
+/// picture: a rough middle.
+pub fn estimated_output_size(video: &VideoTrack, options: ExportOptions, output: &OutputOptions, duration: f64) -> f64 {
+    let (start, end) = output.span(duration);
+    let seconds = end - start;
+    let settings = encode_settings(video, options);
+    let audio = output.audio_bit_rate as f64;
+    match output.format {
+        ExportFormat::Mp4 | ExportFormat::Hevc => (output.bit_rate(&settings) + audio) * seconds / 8.0,
+        ExportFormat::M4a => audio * seconds / 8.0,
+        ExportFormat::Wav => SAMPLE_RATE as f64 * 4.0 * seconds,
+        ExportFormat::Gif => {
+            let (width, height) = gif_dimensions(video, output.gif_size);
+            width as f64 * height as f64 * 0.5 * output.gif_frame_rate.clamp(1, 50) as f64 * seconds
+        }
+        ExportFormat::Png => settings.width as f64 * settings.height as f64 * 1.5,
+    }
+}
+
+fn gif_dimensions(video: &VideoTrack, size: GifSize) -> (u32, u32) {
+    let (width, height) = video.output_size();
+    let scale = (size.long_side() as f64 / width.max(height).max(1) as f64).min(1.0);
+    let side = |length: u32| ((length as f64 * scale).round() as u32).max(2) & !1;
+    (side(width), side(height))
+}
+
 /// The encoder settings for exporting `video` with `options`.
 pub fn encode_settings(video: &VideoTrack, options: ExportOptions) -> EncodeSettings {
     let (base_width, base_height) = video.output_size();
@@ -152,14 +322,32 @@ pub fn spawn(
     path: PathBuf,
     cancel: Arc<AtomicBool>,
 ) -> flume::Receiver<ExportEvent> {
+    spawn_as(job, OutputOptions::default(), path, cancel)
+}
+
+/// Like `spawn`, choosing the kind of file and the stretch of the timeline.
+pub fn spawn_as(
+    job: ExportJob,
+    output: OutputOptions,
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+) -> flume::Receiver<ExportEvent> {
     let (events, receiver) = flume::unbounded();
     std::thread::Builder::new()
         .name("export".into())
         .spawn(move || {
-            let result = run(&job, &path, &cancel, &events);
-            if result.is_err() || cancel.load(Ordering::SeqCst) {
-                let _ = std::fs::remove_file(&path);
-            }
+            // Checked before touching the file: it may be there already.
+            let result = check(&job, &output).and_then(|()| {
+                let mut result = run(&job, &output, &path, &cancel, &events);
+                // Also when cancelled during the very last step.
+                if cancel.load(Ordering::SeqCst) {
+                    result = Err("Export cancelled".into());
+                }
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                result
+            });
             let _ = events.send(match result {
                 Ok(encoder) => ExportEvent::Done { encoder },
                 Err(error) => ExportEvent::Failed(error),
@@ -169,78 +357,207 @@ pub fn spawn(
     receiver
 }
 
+fn check(job: &ExportJob, output: &OutputOptions) -> Result<(), String> {
+    if job.duration <= 0.0 {
+        return Err("The timeline is empty".into());
+    }
+    let (start, end) = output.span(job.duration);
+    if output.format != ExportFormat::Png && end <= start {
+        return Err("Nothing to export: the chosen range is empty".into());
+    }
+    if !output.format.is_available() {
+        return Err("This computer can't write HEVC; choose MP4 (H.264)".into());
+    }
+    let heard = |source: &crate::video_track::AudioSource| source.has_audio && source.start < end - start;
+    if !output.format.has_picture() && !job.video.audio_plan(start).iter().any(heard) {
+        return Err("There is no sound to export".into());
+    }
+    Ok(())
+}
+
 fn run(
     job: &ExportJob,
+    output: &OutputOptions,
     path: &Path,
     cancel: &AtomicBool,
     events: &flume::Sender<ExportEvent>,
 ) -> Result<&'static str, String> {
-    if job.duration <= 0.0 {
-        return Err("The timeline is empty".into());
+    let report = |done: u64, total: u64| {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Export cancelled".to_string());
+        }
+        if done % 10 == 0 {
+            let _ = events.send(ExportEvent::Progress(done as f32 / total as f32));
+        }
+        Ok(())
+    };
+    match output.format {
+        ExportFormat::Mp4 | ExportFormat::Hevc => write_video(job, output, path, &report),
+        ExportFormat::M4a | ExportFormat::Wav => write_sound(job, output, path, &report),
+        ExportFormat::Gif => write_gif(job, output, path, &report),
+        ExportFormat::Png => write_png(job, output, path),
     }
+}
+
+/// Draws the timeline's frames: the clips (with any transition), then
+/// captions and text on top.
+struct Frames<'a> {
+    job: &'a ExportJob,
+    size: (u32, u32),
+    decoders: Decoders,
+    painter: CaptionPainter,
+}
+
+impl<'a> Frames<'a> {
+    fn new(job: &'a ExportJob, size: (u32, u32)) -> Self {
+        Self { job, size, decoders: Decoders::new(size, true), painter: CaptionPainter::new() }
+    }
+
+    fn at(&mut self, time: f64) -> Vec<u8> {
+        let job = self.job;
+        let mut canvas = self.decoders.render_with(&job.video.frame_plan(time), &job.video.overlays(time));
+        self.painter.draw_at(
+            &mut canvas,
+            self.size.0,
+            self.size.1,
+            job.captions.active_at(time).chain(job.texts.active_at(time)),
+            time,
+        );
+        canvas
+    }
+}
+
+/// The timeline's sound from a moment on, in pieces of any size, with
+/// silence after its end.
+struct Samples {
+    audio: TrackAudio,
+    buffer: Vec<f32>,
+    given: u64,
+}
+
+impl Samples {
+    fn new(job: &ExportJob, start: f64) -> Self {
+        Self { audio: TrackAudio::new(job.video.audio_plan(start), SAMPLE_RATE), buffer: Vec::new(), given: 0 }
+    }
+
+    /// What comes next, up to `time` seconds after the start.
+    fn until(&mut self, time: f64) -> Vec<f32> {
+        let end = (time * SAMPLE_RATE as f64).round() as u64 * 2;
+        let wanted = end.saturating_sub(self.given) as usize;
+        while self.buffer.len() < wanted {
+            match self.audio.next_chunk() {
+                Some(chunk) => self.buffer.extend(chunk),
+                None => self.buffer.resize(wanted, 0.0),
+            }
+        }
+        self.given += wanted as u64;
+        let rest = self.buffer.split_off(wanted);
+        std::mem::replace(&mut self.buffer, rest)
+    }
+}
+
+/// Frames that cover `seconds`. A range's length is rarely exact: 1.1 to
+/// 1.2 s at 30 fps is 3 frames, not a fourth one from after the range.
+fn frame_count(seconds: f64, fps: f64) -> u64 {
+    ((seconds * fps - 1e-6).ceil() as u64).max(1)
+}
+
+/// Called with how far it is; an error means stop.
+type Report<'a> = &'a dyn Fn(u64, u64) -> Result<(), String>;
+
+fn write_video(job: &ExportJob, output: &OutputOptions, path: &Path, report: Report) -> Result<&'static str, String> {
     let settings = encode_settings(&job.video, job.options);
+    let (start, end) = output.span(job.duration);
+    let hevc = output.format == ExportFormat::Hevc;
     // Not fatal: without the codec the export falls back to MPEG-4.
     #[cfg(all(target_os = "linux", not(test)))]
-    if let Err(error) = crate::openh264::prepare() {
-        eprintln!("{error}");
+    if !hevc {
+        if let Err(error) = crate::openh264::prepare() {
+            eprintln!("{error}");
+        }
     }
-    let mut encoder =
-        Encoder::create(path, settings).map_err(|error| format!("Could not start the file: {error}"))?;
-    let (width, height) = encoder.size();
+    let streams = Streams {
+        video: Some(if hevc { VideoCodec::Hevc } else { VideoCodec::H264 }),
+        video_bit_rate: (hevc || output.video_bit_rate.is_some()).then(|| output.bit_rate(&settings) as u32),
+        audio_bit_rate: output.audio_bit_rate,
+    };
+    let mut encoder = Encoder::create_with(path, settings, streams)
+        .map_err(|error| format!("Could not start the file: {error}"))?;
     let fps = settings.frame_rate as f64;
-    let frames = (job.duration * fps).ceil() as u64;
-
-    let painter = CaptionPainter::new();
-    let mut decoders = Decoders::new((width, height), true);
-    let mut audio = TrackAudio::new(job.video.audio_plan(0.0), SAMPLE_RATE);
-    let mut audio_buffer: Vec<f32> = Vec::new();
-    let mut audio_written: u64 = 0;
-
-    for index in 0..frames {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Export cancelled".into());
-        }
-        let time = index as f64 / fps;
-
-        // The clips (with any transition), then captions and text on top.
-        let mut canvas = decoders.render_with(&job.video.frame_plan(time), &job.video.overlays(time));
-        painter.draw(
-            &mut canvas,
-            width,
-            height,
-            job.captions.active_at(time).chain(job.texts.active_at(time)),
-        );
+    let count = frame_count(end - start, fps);
+    let mut frames = Frames::new(job, encoder.size());
+    let mut samples = Samples::new(job, start);
+    for index in 0..count {
+        report(index, count)?;
         encoder
-            .write_video(&canvas)
+            .write_video(&frames.at(start + index as f64 / fps))
             .map_err(|error| format!("Could not encode video: {error}"))?;
-
         // Sound up to the end of this frame.
-        let target = (((index + 1) as f64 / fps) * SAMPLE_RATE as f64).round() as u64 * 2;
-        while audio_written < target {
-            if audio_buffer.is_empty() {
-                audio_buffer = audio
-                    .next_chunk()
-                    .unwrap_or_else(|| vec![0.0; 2048]);
-            }
-            let take = ((target - audio_written) as usize).min(audio_buffer.len());
-            let rest = audio_buffer.split_off(take);
-            encoder
-                .write_audio(&audio_buffer)
-                .map_err(|error| format!("Could not encode audio: {error}"))?;
-            audio_written += take as u64;
-            audio_buffer = rest;
-        }
-
-        if index % 10 == 0 {
-            let _ = events.send(ExportEvent::Progress(index as f32 / frames as f32));
-        }
+        encoder
+            .write_audio(&samples.until((index + 1) as f64 / fps))
+            .map_err(|error| format!("Could not encode audio: {error}"))?;
     }
-
     let name = encoder.video_encoder_name();
     encoder
         .finish()
         .map_err(|error| format!("Could not finish the file: {error}"))?;
     Ok(name)
+}
+
+fn write_sound(job: &ExportJob, output: &OutputOptions, path: &Path, report: Report) -> Result<&'static str, String> {
+    let (start, end) = output.span(job.duration);
+    let mut samples = Samples::new(job, start);
+    // Tenths of a second.
+    let count = ((end - start) * 10.0).ceil() as u64;
+    let mut pieces = (0..count).map(|index| {
+        report(index, count)?;
+        Ok(samples.until(((index + 1) as f64 / 10.0).min(end - start)))
+    });
+    if output.format == ExportFormat::Wav {
+        let failed = |error| format!("Could not write the file: {error}");
+        let mut wav = WavWriter::create(path, SAMPLE_RATE, 2).map_err(failed)?;
+        pieces.try_for_each(|piece: Result<_, String>| wav.write(&piece?).map_err(failed))?;
+        wav.finish().map_err(failed)?;
+        return Ok("wav");
+    }
+    let streams = Streams { video: None, audio_bit_rate: output.audio_bit_rate, ..Streams::default() };
+    let mut encoder = Encoder::create_with(path, encode_settings(&job.video, job.options), streams)
+        .map_err(|error| format!("Could not start the file: {error}"))?;
+    let failed = |error| format!("Could not encode audio: {error}");
+    pieces.try_for_each(|piece| encoder.write_audio(&piece?).map_err(failed))?;
+    let name = encoder.video_encoder_name();
+    encoder.finish().map_err(|error| format!("Could not finish the file: {error}"))?;
+    Ok(name)
+}
+
+fn write_gif(job: &ExportJob, output: &OutputOptions, path: &Path, report: Report) -> Result<&'static str, String> {
+    let (start, end) = output.span(job.duration);
+    let size = gif_dimensions(&job.video, output.gif_size);
+    let rate = output.gif_frame_rate.clamp(1, 50);
+    let mut gif =
+        GifEncoder::create(path, size, rate).map_err(|error| format!("Could not start the file: {error}"))?;
+    let mut frames = Frames::new(job, size);
+    let count = frame_count(end - start, rate as f64);
+    for index in 0..count {
+        report(index, count)?;
+        gif.write_video(&frames.at(start + index as f64 / rate as f64))
+            .map_err(|error| format!("Could not encode the GIF: {error}"))?;
+    }
+    gif.finish().map_err(|error| format!("Could not finish the file: {error}"))?;
+    Ok("gif")
+}
+
+fn write_png(job: &ExportJob, output: &OutputOptions, path: &Path) -> Result<&'static str, String> {
+    let settings = encode_settings(&job.video, job.options);
+    let mut time = output.span(job.duration).0;
+    // With the playhead at the very end, the last frame.
+    if time >= job.duration - 1e-6 {
+        time = (job.duration - 1.0 / job.video.frame_rate().max(1.0)).max(0.0);
+    }
+    let canvas = Frames::new(job, (settings.width, settings.height)).at(time);
+    media::save_png(path, settings.width, settings.height, &canvas)
+        .map_err(|error| format!("Could not save the picture: {error}"))?;
+    Ok("png")
 }
 
 #[cfg(test)]
@@ -444,6 +761,139 @@ mod tests {
         }
         assert!(peak > 0.05, "the audio lane should be heard: {peak}");
         let _ = std::fs::remove_file(out);
+    }
+
+    /// Every kind of file from the green second of the fixture.
+    #[test]
+    fn exports_a_range_in_every_format() {
+        let path = fixture();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path.clone(), media::probe(&path).unwrap());
+        video.append(id);
+        let export = |output: OutputOptions, video: &VideoTrack| {
+            let extension = output.format.extension();
+            let out = std::env::temp_dir()
+                .join(format!("opencut-range-{:?}-{}.{extension}", output.format, std::process::id()));
+            let job = ExportJob {
+                duration: video.duration(),
+                video: video.clone(),
+                captions: CaptionTrack::default(),
+                texts: CaptionTrack::default(),
+                options: ExportOptions { resolution: Resolution::Source, ..ExportOptions::default() },
+            };
+            let events = spawn_as(job, output, out.clone(), Arc::new(AtomicBool::new(false)));
+            loop {
+                match events.recv().unwrap() {
+                    ExportEvent::Done { .. } => return Ok(out),
+                    ExportEvent::Failed(error) => return Err(error),
+                    ExportEvent::Progress(_) => {}
+                }
+            }
+        };
+        for format in ExportFormat::ALL {
+            let output = OutputOptions { format, range: Some((1.0, 2.0)), ..OutputOptions::default() };
+            let out = match export(output, &video) {
+                Err(error) => {
+                    assert!(!format.is_available(), "{format:?}: {error}");
+                    continue;
+                }
+                Ok(out) => out,
+            };
+            let info = media::probe(&out).unwrap();
+            assert_eq!(info.video.is_some(), format.has_picture(), "{format:?}");
+            assert_eq!(info.has_audio, format.has_sound(), "{format:?}");
+            if format != ExportFormat::Png {
+                assert!((info.duration - 1.0).abs() < 0.1, "{format:?}: {}", info.duration);
+            }
+            if format.has_picture() {
+                let mut decoder = media::VideoDecoder::open(&out, 160, 90).unwrap();
+                for time in [0.1, 0.8] {
+                    let frame = decoder.frame_at(time).unwrap().unwrap();
+                    let [b, g, r] = [frame.bgra[0], frame.bgra[1], frame.bgra[2]];
+                    assert!(g > 100 && r < 80 && b < 80, "{format:?} at {time}: {r} {g} {b}");
+                }
+            }
+            let _ = std::fs::remove_file(out);
+        }
+
+        let empty = OutputOptions { range: Some((2.0, 2.0)), ..OutputOptions::default() };
+        assert!(export(empty, &video).is_err());
+        let clip = video.clip_at(0.0).unwrap().clip.id;
+        video.set_volume(clip, 0.0);
+        let silent = OutputOptions { format: ExportFormat::M4a, ..OutputOptions::default() };
+        assert_eq!(export(silent, &video), Err("There is no sound to export".into()));
+    }
+
+    #[test]
+    fn a_range_has_no_frame_from_after_it() {
+        assert_eq!(frame_count(1.2 - 1.1, 30.0), 3);
+        assert_eq!(frame_count(2.0, 30.0), 60);
+        assert_eq!(frame_count(2.01, 30.0), 61);
+        assert_eq!(frame_count(0.001, 10.0), 1);
+    }
+
+    /// The picture saved is the one under the playhead, whatever frame rate
+    /// is chosen for videos.
+    #[test]
+    fn a_png_near_the_end_is_the_frame_shown() {
+        let path = fixture();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path.clone(), media::probe(&path).unwrap());
+        let clip = video.append(id).unwrap();
+        // Ends just after red turns green.
+        video.trim(clip, crate::captions::Edge::End, 1.1 - video.duration());
+        let duration = video.duration();
+        for (time, green) in [(0.95, false), (1.05, true), (duration, true)] {
+            let out = std::env::temp_dir().join(format!("opencut-last-{}.png", std::process::id()));
+            let job = ExportJob {
+                duration,
+                video: video.clone(),
+                captions: CaptionTrack::default(),
+                texts: CaptionTrack::default(),
+                options: ExportOptions { frame_rate: Some(5), ..ExportOptions::default() },
+            };
+            let output = OutputOptions { format: ExportFormat::Png, range: Some((time, time)), ..Default::default() };
+            let events = spawn_as(job, output, out.clone(), Arc::new(AtomicBool::new(false)));
+            assert!(matches!(events.iter().last(), Some(ExportEvent::Done { .. })));
+            let pixel = image::open(&out).unwrap().to_rgb8().get_pixel(20, 20).0;
+            assert_eq!(pixel[1] > pixel[0], green, "{time}: {pixel:?}");
+            let _ = std::fs::remove_file(out);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_export_never_says_done() {
+        let path = fixture();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path.clone(), media::probe(&path).unwrap());
+        video.append(id);
+        for format in [ExportFormat::Png, ExportFormat::Wav] {
+            let out = std::env::temp_dir().join(format!("opencut-cancel-{}.{}", std::process::id(), format.extension()));
+            let job = ExportJob {
+                duration: video.duration(),
+                video: video.clone(),
+                captions: CaptionTrack::default(),
+                texts: CaptionTrack::default(),
+                options: ExportOptions::default(),
+            };
+            let output = OutputOptions { format, ..OutputOptions::default() };
+            let events = spawn_as(job, output, out.clone(), Arc::new(AtomicBool::new(true)));
+            assert!(matches!(events.iter().last(), Some(ExportEvent::Failed(_))), "{format:?}");
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    fn the_default_output_is_what_it_was() {
+        let path = fixture();
+        let mut video = VideoTrack::default();
+        let id = video.add_media(path.clone(), media::probe(&path).unwrap());
+        video.append(id);
+        let (options, output) = (ExportOptions::default(), OutputOptions::default());
+        let before = estimated_size(&encode_settings(&video, options), 3.0);
+        assert!((estimated_output_size(&video, options, &output, 3.0) - before).abs() < 1.0);
+        assert_eq!(gif_dimensions(&video, GifSize::Large), (160, 90), "never enlarged");
+        assert_eq!(output.span(3.0), (0.0, 3.0));
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! Mixes every sound on the timeline: each source decoded from its place in
-//! time, at its speed (pitch kept), shaped by its fades and volume, with
-//! auto-duck, and summed. Used for playback, export and auto captions.
+//! time, at its speed (pitch kept), with its effects, shaped by its fades,
+//! volume and pan, with auto-duck, and summed. Used for playback, export
+//! and auto captions.
 
 use std::collections::VecDeque;
 
 use crate::video_track::AudioSource;
+use crate::voice::Chain;
 
 /// Frames (stereo sample pairs) mixed per chunk.
 const CHUNK_FRAMES: u64 = 2048;
@@ -18,32 +20,47 @@ struct Voice {
     opened: bool,
     /// Decoded samples not mixed yet (interleaved stereo).
     pending: VecDeque<f32>,
-    /// For clips not at normal speed: keeps the pitch while changing pace.
-    stretch: Option<crate::stretch::Stretch>,
+    /// For clips not played as recorded: speed, tone and effects.
+    chain: Option<Chain>,
 }
 
 impl Voice {
+    /// Opens the file where `skip` timeline seconds into the source are.
+    fn open(&mut self, skip: f64, rate: u32) {
+        let source = &self.source;
+        // Echoes and the like start a little earlier, unheard, so joining
+        // a clip midway sounds as if it had played from its start.
+        let warm_up = crate::voice::warm_up(&AudioSource {
+            clip_offset: source.clip_offset + skip,
+            ..source.clone()
+        });
+        let start = source.source_start + (skip - warm_up) * source.speed;
+        self.decoder = media::AudioDecoder::open(&source.path, rate).ok().and_then(|mut decoder| {
+            decoder.seek(start).ok()?;
+            Some(decoder)
+        });
+        self.chain = Chain::new(source, rate);
+        let unheard = (warm_up * rate as f64).round() as usize * 2;
+        if unheard > 0 {
+            self.fill(unheard);
+            self.pending.drain(..unheard);
+        }
+    }
+
     /// Fills `pending` to at least `wanted` samples: decoded, stretched to
     /// the clip's speed, and silence once the file runs out.
     fn fill(&mut self, wanted: usize) {
         while self.pending.len() < wanted {
             match self.decoder.as_mut().map(|decoder| decoder.next_samples()) {
-                Some(Ok(Some(samples))) => match &mut self.stretch {
-                    Some(stretch) => {
-                        stretch.push(&samples);
-                        let mut out = Vec::new();
-                        stretch.pull(&mut out);
-                        self.pending.extend(out);
-                    }
+                Some(Ok(Some(samples))) => match &mut self.chain {
+                    Some(chain) => self.pending.extend(chain.push(samples)),
                     None => self.pending.extend(samples),
                 },
                 // The file ended early or can't be read.
                 _ => {
                     self.decoder = None;
-                    if let Some(stretch) = &mut self.stretch {
-                        let mut out = Vec::new();
-                        stretch.finish(&mut out);
-                        self.pending.extend(out);
+                    if let Some(mut chain) = self.chain.take() {
+                        self.pending.extend(chain.finish());
                     }
                     if self.pending.len() < wanted {
                         self.pending.resize(wanted, 0.0);
@@ -105,7 +122,7 @@ impl TrackAudio {
                     decoder: None,
                     opened: false,
                     pending: VecDeque::new(),
-                    stretch: None,
+                    chain: None,
                 }
             })
             .collect();
@@ -139,30 +156,22 @@ impl TrackAudio {
             if !voice.opened {
                 voice.opened = true;
                 // Joining partway (playback started inside this clip).
-                let skip = (begin - voice.start) as f64 / rate as f64 * voice.source.speed;
-                voice.decoder = media::AudioDecoder::open(&voice.source.path, rate)
-                    .ok()
-                    .and_then(|mut decoder| {
-                        decoder.seek(voice.source.source_start + skip).ok()?;
-                        Some(decoder)
-                    });
-                if (voice.source.speed - 1.0).abs() > 1e-3 {
-                    voice.stretch = Some(crate::stretch::Stretch::new(voice.source.speed, rate));
-                }
+                voice.open((begin - voice.start) as f64 / rate as f64, rate);
             }
             let wanted = ((finish - begin) * 2) as usize;
             voice.fill(wanted);
             let offset = ((begin - from) * 2) as usize;
             let target = if voice.source.duck { &mut ducked } else { &mut mix };
             let samples: Vec<f32> = voice.pending.drain(..wanted).collect();
+            let (left, right) = voice.source.sound.gains();
             for (index, pair) in samples.chunks_exact(2).enumerate() {
                 let gain = voice.gain(begin + index as u64, rate);
-                target[offset + index * 2] += pair[0] * gain;
-                target[offset + index * 2 + 1] += pair[1] * gain;
+                target[offset + index * 2] += pair[0] * gain * left;
+                target[offset + index * 2 + 1] += pair[1] * gain * right;
             }
             if voice.end <= to {
                 voice.decoder = None;
-                voice.stretch = None;
+                voice.chain = None;
                 voice.pending = VecDeque::new();
             }
         }
@@ -212,6 +221,7 @@ mod tests {
             clip_offset: 0.0,
             clip_length: duration,
             duck: false,
+            sound: Default::default(),
         }
     }
 
@@ -228,6 +238,35 @@ mod tests {
     fn peak(samples: &[f32], from: f64, to: f64) -> f32 {
         let (a, b) = ((from * 48_000.0) as usize * 2, (to * 48_000.0) as usize * 2);
         samples[a..b.min(samples.len())].iter().step_by(2).fold(0.0, |p, s| p.max(s.abs()))
+    }
+
+    #[test]
+    fn pan_and_loudness_set_each_side() {
+        use crate::sound::Sound;
+        let right = |samples: &[f32]| samples.iter().skip(1).step_by(2).fold(0f32, |p, s| p.max(s.abs()));
+        let plain = mix(vec![source(0.0, 1.0)]);
+        let mut panned = source(0.0, 1.0);
+        panned.sound = Sound { pan: -0.5, normalize: true, normalize_gain: 2.0, ..Sound::default() };
+        let out = mix(vec![panned]);
+        assert!((peak(&out, 0.2, 0.8) / peak(&plain, 0.2, 0.8) - 2.0).abs() < 0.01);
+        assert!((right(&out) / right(&plain) - 1.0).abs() < 0.01);
+    }
+
+    /// Playback from the middle of a clip matches the same moment of an
+    /// export, which plays it from the start.
+    #[test]
+    fn joining_midway_sounds_the_same() {
+        use crate::sound::{Equalizer, Sound, VoiceEffect};
+        for voice in [VoiceEffect::Echo, VoiceEffect::Reverb, VoiceEffect::Megaphone] {
+            let mut whole = source(0.0, 3.0);
+            whole.sound = Sound { voice, equalizer: Equalizer::Warm, ..Sound::default() };
+            let mut joined = whole.clone();
+            (joined.source_start, joined.clip_offset, joined.duration) = (2.5, 2.5, 0.5);
+            let (whole, joined) = (mix(vec![whole]), mix(vec![joined]));
+            // The coder's own start-up differs a little after a seek.
+            let off = whole[240_000..].iter().zip(&joined).fold(0f32, |p, (a, b)| p.max((a - b).abs()));
+            assert!(off < 0.02, "{voice:?}: {off}");
+        }
     }
 
     #[test]

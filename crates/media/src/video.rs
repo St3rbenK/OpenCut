@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 
 use ffmpeg_next as ffmpeg;
@@ -20,6 +21,12 @@ pub struct VideoFrame {
 
 /// How far ahead decoding forward beats seeking to a keyframe.
 const FORWARD_LIMIT: f64 = 2.0;
+
+/// Decoded frames kept to play backwards from: about a second of 1080p.
+/// More would mean fewer trips back to a keyframe, but phones run this too.
+const BACKWARD_BYTES: usize = 96 << 20;
+/// And at least this many, however large.
+const BACKWARD_FRAMES: usize = 6;
 
 pub struct VideoDecoder {
     source: Source,
@@ -51,6 +58,8 @@ struct Stream {
     /// A frame decoded past the last request, kept for the next one.
     pending: Option<(f64, ffmpeg::frame::Video)>,
     at_end: bool,
+    /// For playing backwards: the frames leading up to the last request.
+    backward: Option<VecDeque<(f64, ffmpeg::frame::Video)>>,
 }
 
 impl VideoDecoder {
@@ -86,6 +95,22 @@ impl VideoDecoder {
         self
     }
 
+    /// Never scales frames past their own size, even to cover: for pictures
+    /// that are cut and resized afterwards.
+    pub fn without_upscale(mut self) -> Self {
+        self.upscale = false;
+        self
+    }
+
+    /// Expects ever earlier times: decodes a stretch of frames at once and
+    /// shows them last to first, instead of seeking for every one.
+    pub fn with_backward(mut self) -> Self {
+        if let Source::Stream(stream) = &mut self.source {
+            stream.backward = Some(VecDeque::new());
+        }
+        self
+    }
+
     /// The frame on screen at `time` seconds into the file.
     pub fn frame_at(&mut self, time: f64) -> Result<Option<VideoFrame>, Error> {
         let (max_size, upscale, cover) = (self.max_size, self.upscale, self.cover);
@@ -103,7 +128,12 @@ impl VideoDecoder {
             }
             Source::Stream(stream) => {
                 let (turns, mirrored) = (stream.turns, stream.mirrored);
-                let Some((time, frame)) = stream.frame_at(time)? else {
+                let shown = if stream.backward.is_some() {
+                    stream.frame_backward(time)?
+                } else {
+                    stream.frame_at(time)?
+                };
+                let Some((time, frame)) = shown else {
                     return Ok(None);
                 };
                 let shown = if turns % 2 == 1 {
@@ -151,7 +181,51 @@ impl Stream {
             current: None,
             pending: None,
             at_end: false,
+            backward: None,
         })
+    }
+
+    /// `frame_at` from the frames kept, decoding the stretch that ends at
+    /// `time` when it isn't among them.
+    fn frame_backward(&mut self, time: f64) -> Result<Option<(f64, &ffmpeg::frame::Video)>, Error> {
+        let time = time.max(0.0);
+        // Left in place empty, to go on backwards after an error.
+        let mut kept = self.backward.replace(VecDeque::new()).unwrap_or_default();
+        let covered = kept.front().is_some_and(|(first, _)| *first <= time + 1e-3)
+            && kept.back().is_some_and(|(last, _)| time < *last || self.at_end);
+        if !covered {
+            let near = !self.at_end
+                && kept.back().is_some_and(|(last, _)| time >= *last && time < last + FORWARD_LIMIT);
+            if !near {
+                // Back to a keyframe about as far as the frames that fit.
+                let (room, frame_time) = match (kept.front(), kept.back()) {
+                    (Some((first, _)), Some((last, frame))) if kept.len() > 1 => (
+                        (BACKWARD_BYTES / frame_bytes(frame).max(1)).clamp(BACKWARD_FRAMES, 90),
+                        (last - first) / (kept.len() - 1) as f64,
+                    ),
+                    _ => (BACKWARD_FRAMES, 1.0 / 30.0),
+                };
+                kept.clear();
+                seek(&mut self.input, (time - room as f64 * frame_time).max(0.0) + self.start)?;
+                self.decoder.flush();
+                self.at_end = false;
+            }
+            let mut size: usize = kept.iter().map(|(_, frame)| frame_bytes(frame)).sum();
+            // Up to one frame past `time`, to know how long the last lasts.
+            while let Some((t, frame)) = self.decode_next()? {
+                size += frame_bytes(&frame);
+                kept.push_back((t, frame));
+                while size > BACKWARD_BYTES && kept.len() > BACKWARD_FRAMES {
+                    size -= kept.pop_front().map_or(0, |(_, frame)| frame_bytes(&frame));
+                }
+                if t > time + 1e-3 {
+                    break;
+                }
+            }
+        }
+        let kept = self.backward.insert(kept);
+        let index = kept.partition_point(|(t, _)| *t <= time + 1e-3).saturating_sub(1);
+        Ok(kept.get(index).map(|(time, frame)| (*time, frame)))
     }
 
     /// The frame on screen at `time` seconds into the file.
@@ -220,6 +294,10 @@ fn output_size(source: (u32, u32), max: (u32, u32), upscale: bool, cover: bool) 
     // The nearest even size, so a picture that fills `max` isn't cut short.
     let even = |side: u32| ((side as f64 * scale / 2.0).round() as u32 * 2).max(2);
     (even(source.0), even(source.1))
+}
+
+fn frame_bytes(frame: &ffmpeg::frame::Video) -> usize {
+    (0..frame.planes()).map(|plane| frame.data(plane).len()).sum()
 }
 
 fn has_alpha(format: Pixel) -> bool {
