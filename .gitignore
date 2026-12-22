@@ -11,3 +11,5 @@ docs/
 
 # FFmpeg builds from crates/media/setup
 .cache/
+# The saved release list, written when the page is published
+/site/releases.json
