@@ -93,8 +93,9 @@ impl Held {
         let (w, h) = (self.area.size.0 / 2.0, self.area.size.1 / 2.0);
         if self.turns {
             let gap = TURN_GAP / view.scale;
-            // Below; above or inside where that is out of sight.
-            let places = [h + gap, -h - gap, h - gap].map(|y| self.area.spot((0.0, y)));
+            // Below; above, or inside at the top (captions sit at the
+            // bottom), where that is out of sight.
+            let places = [h + gap, -h - gap, gap - h].map(|y| self.area.spot((0.0, y)));
             let seen = places.into_iter().find(|spot| view.shows(*spot));
             handles.push((Handle::Turn, seen.unwrap_or(places[2])));
         }
