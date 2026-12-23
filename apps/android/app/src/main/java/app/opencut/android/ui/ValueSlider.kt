@@ -42,7 +42,6 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.opencut.android.R
 import kotlin.math.abs
@@ -147,14 +146,7 @@ fun ValueSlider(
             ),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                label,
-                Modifier.weight(1f),
-                color = Palette.MutedForeground,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            FitText(label, Palette.MutedForeground, MaterialTheme.typography.bodySmall, Modifier.weight(1f))
             Text(
                 format(shown),
                 Modifier.padding(start = Space.sm),

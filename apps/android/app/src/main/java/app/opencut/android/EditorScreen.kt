@@ -411,20 +411,24 @@ private fun Toolbar(editor: Editor, ui: EditorUi, pick: (ImportTarget) -> Unit) 
     val item = timeline.selectedText ?: timeline.selectedCaption
     val group = ui.group
     // Each set of tools starts scrolled to its first one.
-    key(clip != null, item != null, group) {
-        ToolStrip {
-            val tools = when {
-                clip != null -> clipTools(editor, ui, clip)
-                item != null -> itemTools(editor, ui, item)
-                group != null -> ui.groupTools(group)
-                else -> mainTools(editor, ui, pick)
+    val set = Triple(clip != null, item != null, group)
+    val tools = when {
+        clip != null -> clipTools(editor, ui, clip)
+        item != null -> itemTools(editor, ui, item)
+        group != null -> ui.groupTools(group)
+        else -> mainTools(editor, ui, pick)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        // Always in reach, however far the tools are scrolled.
+        if (clip != null || item != null || group != null) {
+            IconAction(R.drawable.ic_chevron_left, stringResource(R.string.shell_back), {
+                if (clip != null || item != null) editor.selectNone() else ui.group = null
+            })
+        }
+        key(set) {
+            ToolStrip(Modifier.weight(1f), remember { ui.toolScroll(set) }) {
+                tools.forEach { ToolButton(it.icon, stringResource(it.label), it.action, active = it.on) }
             }
-            if (clip != null || item != null || group != null) {
-                IconAction(R.drawable.ic_chevron_left, stringResource(R.string.shell_back), {
-                    if (clip != null || item != null) editor.selectNone() else ui.group = null
-                }, Modifier.align(Alignment.CenterVertically))
-            }
-            tools.forEach { ToolButton(it.icon, stringResource(it.label), it.action, active = it.on) }
         }
     }
 }

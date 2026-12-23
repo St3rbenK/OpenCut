@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -316,10 +318,16 @@ private fun ColumnScope.CaptionList(
         val row = captions.indexOfFirst { it.id == said }
         if (editor.playing && row >= 0) rows.animateScrollToItem(row)
     }
-    // One made or split here may be out of sight.
-    LaunchedEffect(open?.id) {
+    // One made, split or tapped here may be out of sight, or open past the edge.
+    // Its field and tools only show once [words] follows it.
+    LaunchedEffect(open?.id, words.item) {
         val row = captions.indexOfFirst { it.id == open?.id }
-        if (row >= 0 && rows.layoutInfo.visibleItemsInfo.none { it.index == row }) rows.animateScrollToItem(row)
+        if (row < 0 || words.item?.second != open?.id) return@LaunchedEffect
+        withFrameNanos {} // Laid out.
+        val place = rows.layoutInfo
+        val seen = place.visibleItemsInfo.firstOrNull { it.index == row }
+        val over = seen?.let { it.offset + it.size - place.viewportEndOffset } ?: 0
+        if (seen == null || seen.offset < 0) rows.animateScrollToItem(row) else if (over > 0) rows.animateScrollBy(over.toFloat())
     }
     LazyColumn(Modifier.weight(1f).fillMaxWidth(), rows, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         items(captions, key = { it.id }) { caption ->

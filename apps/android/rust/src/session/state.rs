@@ -104,7 +104,8 @@ impl Session {
             "start": clip.start, "duration": clip.duration, "source_start": clip.source_start,
             "speed": clip.speed, "volume": clip.volume, "fade_in": clip.fades.0, "fade_out": clip.fades.1,
             "has_video": asset.is_some_and(|asset| asset.info.video.is_some()),
-            "has_audio": asset.is_some_and(|asset| asset.info.has_audio),
+            // A freeze frame is silent.
+            "has_audio": !clip.frozen && asset.is_some_and(|asset| asset.info.has_audio),
             "held": self.video.is_held(clip.id), "frozen": clip.frozen, "reversed": clip.reversed,
             "can_detach_audio": self.video.can_detach_audio(clip.id),
             "look": changes(clip.look), "effects": clip.effects, "animations": clip.animations,

@@ -1,5 +1,6 @@
 package app.opencut.android
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -66,6 +67,18 @@ class EditorUi {
 
     /** Zoom, scroll and the like. Here, so that they outlast a panel hiding the timeline. */
     val timeline = TimelineState()
+
+    private var tools: Any? = null
+    private var toolScroll = ScrollState(0)
+
+    /** Where the toolbar is scrolled to: at the first tool for a new [set] of them, where it was after a panel. */
+    fun toolScroll(set: Any): ScrollState {
+        if (tools != set) {
+            tools = set
+            toolScroll = ScrollState(0)
+        }
+        return toolScroll
+    }
 
     /** Where Panel.Import puts what is picked. */
     var importTarget by mutableStateOf(ImportTarget.Main)

@@ -440,6 +440,8 @@ fn clips_are_cut_turned_and_replaced() {
     let state = app.step(json!({"op": "freeze", "at": 1.5, "duration": 1.0}));
     assert!(close(&state["duration"], 4.0));
     let frozen = state["main"].as_array().unwrap().iter().find(|clip| clip["frozen"] == true).unwrap();
+    // Its file has sound, it doesn't.
+    assert_eq!([&frozen["has_audio"], &state["main"][0]["has_audio"]], [false, true]);
     assert_eq!(app.fails(json!({"op": "reverse", "id": frozen["id"], "on": true})), "held");
     app.run(json!({"op": "undo"}));
 

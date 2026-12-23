@@ -48,7 +48,7 @@ During a voice-over the timeline and the preview take no touches.
 
 ## Files the app keeps
 
-Projects are saved when the app is left or closed, every 30 seconds while editing, and before an
+Projects are saved when the app is left or closed, every 30 seconds while editing (a new one within 2 seconds of having something in it), and before an
 export or captions. The home screen deletes copied media, voice-overs and unpublished exports that
 no saved project uses (`forgetUnusedFiles`), once no editor is open.
 
@@ -63,10 +63,10 @@ PickGrid(items, selected: T?, onPick, label: @Composable (T) -> String, modifier
 SwatchRow(color: Long?, onPick, modifier, swatches)
 ColorPicker(color: Long, onChange, modifier, swatches, onFinished)
 SwitchRow(label, checked, onChange, modifier, hint, enabled)
-ToolButton(icon, label, onClick, modifier, enabled, active, tint); ToolStrip(modifier) { … }
+ToolButton(icon, label, onClick, modifier, enabled, active, tint); ToolStrip(modifier, scroll) { … }
 IconAction(icon, description, onClick, modifier, enabled, tint, iconSize)
 PrimaryButton / SecondaryButton(label, onClick, modifier, enabled, icon)
-SectionLabel(text); Hint(text)
+SectionLabel(text); Hint(text); FitText(text, color, style, modifier)   // one line, smaller rather than cut
 EmptyState(icon, title, modifier, hint, action)
 ConfirmDialog(title, text, confirm, onConfirm, onDismiss, destructive, other: Pair<String, () -> Unit>?)   // other: in place of Cancel
 TextDialog(title, value, confirm, onConfirm, onDismiss, blank: String?)   // blank: what no text means; null refuses it

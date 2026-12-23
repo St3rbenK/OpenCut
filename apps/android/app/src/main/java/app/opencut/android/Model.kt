@@ -437,6 +437,12 @@ data class Catalog(
     val limits: Limits = Limits(),
 ) {
     val loaded: Boolean get() = transitions.isNotEmpty()
+
+    /** What to call an item on the timeline: a shape without words by its kind, in the phone's language. */
+    fun title(item: Item): String {
+        val kind = item.shape?.kind?.takeIf { item.text.isBlank() }
+        return shapes.firstOrNull { it.value == kind }?.label ?: item.title
+    }
 }
 
 data class Limits(

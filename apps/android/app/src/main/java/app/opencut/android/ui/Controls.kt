@@ -5,6 +5,7 @@ import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,22 +36,46 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+
+/** One line that gets smaller rather than lose its end: long words, large fonts. Past [SMALLEST] it takes a second line. */
+@Composable
+fun FitText(text: String, color: Color, style: TextStyle, modifier: Modifier = Modifier) {
+    val density = LocalDensity.current
+    var size by remember(text, style, density) { mutableFloatStateOf(1f) }
+    val smallest = size <= SMALLEST
+    Text(
+        text, modifier,
+        color = color,
+        style = style.copy(fontSize = style.fontSize * size),
+        textAlign = if (smallest) TextAlign.Center else null,
+        maxLines = if (smallest) 2 else 1,
+        overflow = TextOverflow.Ellipsis,
+        onTextLayout = { if (!smallest && it.isLineEllipsized(0)) size -= 0.05f },
+    )
+}
+
+private const val SMALLEST = 0.76f
 
 /** A short tick under the finger: a snap, a value back at its default. */
 @Composable
@@ -105,17 +130,17 @@ fun ToolButton(
         verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
     ) {
         Icon(painterResource(icon), null, Modifier.size(22.dp), tint = color)
-        Text(label, color = color, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        FitText(label, color, MaterialTheme.typography.labelSmall)
     }
 }
 
 /** The row the tools sit in; it scrolls sideways. Wrap it in `key(…)` so each set of tools starts at its first one. */
 @Composable
-fun ToolStrip(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
+fun ToolStrip(modifier: Modifier = Modifier, scroll: ScrollState = rememberScrollState(), content: @Composable RowScope.() -> Unit) {
     Row(
         modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
+            .horizontalScroll(scroll)
             .padding(horizontal = Space.sm, vertical = Space.xs),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         content = content,
@@ -236,13 +261,7 @@ fun SegmentedTabs(labels: List<String>, selected: Int, onSelect: (Int) -> Unit, 
                         .padding(horizontal = Space.md),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        label,
-                        color = if (on) Palette.Foreground else Palette.MutedForeground,
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    FitText(label, if (on) Palette.Foreground else Palette.MutedForeground, MaterialTheme.typography.labelLarge)
                 }
             }
         }
@@ -291,13 +310,11 @@ fun <T> PickGrid(
                         .border(2.dp, if (on) Palette.Primary else Color.Transparent, Radius.md),
                     contentAlignment = Alignment.Center,
                 ) { picture(item) }
-                Text(
+                FitText(
                     label(item),
+                    if (on) Palette.Primary else Palette.MutedForeground,
+                    MaterialTheme.typography.labelSmall,
                     Modifier.padding(horizontal = 2.dp, vertical = Space.xs),
-                    color = if (on) Palette.Primary else Palette.MutedForeground,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

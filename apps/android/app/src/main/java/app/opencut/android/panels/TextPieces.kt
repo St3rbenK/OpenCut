@@ -41,7 +41,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.opencut.android.CaptionStyle
 import app.opencut.android.Editor
@@ -50,6 +49,7 @@ import app.opencut.android.ItemKind
 import app.opencut.android.R
 import app.opencut.android.patch
 import app.opencut.android.ui.ColorPicker
+import app.opencut.android.ui.FitText
 import app.opencut.android.ui.IconAction
 import app.opencut.android.ui.Palette
 import app.opencut.android.ui.Radius
@@ -201,13 +201,11 @@ internal fun <T> CardRow(
                         .border(2.dp, if (on) Palette.Primary else Color.Transparent, Radius.md),
                     contentAlignment = Alignment.Center,
                 ) { picture(choice) }
-                Text(
+                FitText(
                     label(choice),
+                    if (on) Palette.Primary else Palette.MutedForeground,
+                    MaterialTheme.typography.labelSmall,
                     Modifier.heightIn(min = 20.dp).padding(horizontal = 2.dp, vertical = 2.dp),
-                    color = if (on) Palette.Primary else Palette.MutedForeground,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

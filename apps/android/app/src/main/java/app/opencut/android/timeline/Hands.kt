@@ -54,7 +54,9 @@ internal class Hands(
     /** The rows of the newest state, made once. */
     fun rows(timeline: Timeline = editor.timeline): Rows {
         val metrics = metrics!!
-        return made?.takeIf { it.timeline === timeline && it.metrics === metrics } ?: Rows(timeline, metrics).also { made = it }
+        val catalog = editor.catalog
+        return made?.takeIf { it.timeline === timeline && it.metrics === metrics && it.catalog === catalog }
+            ?: Rows(timeline, metrics, catalog).also { made = it }
     }
 
     override fun sight() = Sight(rows(), width, height, state.viewTime(editor), state.scale, state.scroll)
@@ -147,7 +149,7 @@ internal class Hands(
     /** The finger held still: lifts what is under it. */
     private suspend fun AwaitPointerEventScope.hold(down: PointerInputChange) {
         val at = down.position
-        val hit = sight().hit(at.x, at.y)
+        val hit = sight().held(at.x, at.y)
         val handle = sight().handleAt(at.x, at.y)
         when {
             hit is Hit.OnHead -> if (hit.row.lane != null) {

@@ -130,7 +130,7 @@ private fun Tracks(editor: Editor, state: TimelineState, compact: Boolean, onAdd
             hands.width = constraints.maxWidth.toFloat()
             hands.height = height
         }
-        ShowSelected(state, hands, rows.single?.first?.key, height)
+        ShowSelected(state, hands, rows.single?.let { (row, block) -> row.key to block.line }, height)
         Box(
             Modifier
                 .fillMaxSize()
@@ -156,10 +156,10 @@ private fun Tracks(editor: Editor, state: TimelineState, compact: Boolean, onAdd
     BackHandler(state.selecting && ui.panel == null) { state.selecting = false }
 }
 
-/** Brings the row of what was just selected into sight. */
+/** Brings what was just selected into sight: its row, and its line of it. */
 @Composable
-private fun ShowSelected(state: TimelineState, hands: Hands, row: String?, height: Float) {
-    LaunchedEffect(row, height) {
+private fun ShowSelected(state: TimelineState, hands: Hands, place: Pair<String, Int>?, height: Float) {
+    LaunchedEffect(place, height) {
         val rows = hands.rows()
         if (!state.placed) {
             // The first time, as much above the main track as below.
@@ -168,7 +168,8 @@ private fun ShowSelected(state: TimelineState, hands: Hands, row: String?, heigh
         }
         // While something is held it stays under the finger.
         if (state.held != null) return@LaunchedEffect
-        val to = rows.scrollTo(rows.list.firstOrNull { it.key == row } ?: return@LaunchedEffect, height, state.scroll)
+        val (row, block) = rows.single ?: return@LaunchedEffect
+        val to = rows.scrollTo(row, block, height, state.scroll)
         if (to != state.scroll) animate(state.scroll, to) { value, _ -> state.scroll = value }
     }
 }
@@ -225,18 +226,18 @@ private fun SelectionBar(editor: Editor, state: TimelineState, height: Dp) {
 private data class Named(val name: String, val kind: ItemKind?, val id: Long)
 
 /** Everything there is at [time], on every track. */
-private fun Timeline.thingsAt(time: Double): List<Named> {
+private fun Timeline.thingsAt(time: Double, catalog: Catalog): List<Named> {
     val clips = listOfNotNull(clipAt(time)) + lanes.flatMap { it.clips }.filter { time >= it.start && time < it.end }
     val items = captions.map { ItemKind.Caption to it } + texts.map { ItemKind.Text to it }
     return clips.map { Named(it.name, null, it.id) } +
-        items.filter { (_, item) -> time >= item.start && time < item.end }.map { (kind, item) -> Named(item.title, kind, item.id) }
+        items.filter { (_, item) -> time >= item.start && time < item.end }.map { (kind, item) -> Named(catalog.title(item), kind, item.id) }
 }
 
 /** What a screen reader says of the timeline, and what it can do instead of the gestures. */
 @Composable
 private fun Modifier.spoken(editor: Editor, hands: Hands): Modifier {
     // Mostly the same from one frame to the next while it plays.
-    val things by remember(editor) { derivedStateOf { editor.timeline.thingsAt(editor.playhead) } }
+    val things by remember(editor) { derivedStateOf { editor.timeline.thingsAt(editor.playhead, editor.catalog) } }
     val cutHere by remember(editor) { derivedStateOf { editor.timeline.clipBeforeCut(editor.playhead)?.id } }
     val name = stringResource(R.string.timeline_name)
     val select = stringResource(R.string.timeline_select_here)

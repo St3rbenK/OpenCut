@@ -40,6 +40,9 @@ private const val SOUND_WAIT = 0.6
 /** Between savings while editing, as on the desktop. In milliseconds. */
 private const val AUTOSAVE = 30_000L
 
+/** A project without a file yet is only in memory: it is written as soon as there is something in it. */
+private const val FIRST_SAVE = 2_000L
+
 /**
  * One open project: every command of the engine as a function, and what
  * screens show as Compose state. Use it from the main thread; nothing here
@@ -137,7 +140,7 @@ class Editor(private val context: Context, scope: CoroutineScope) {
         run(patch("op" to "state"))
         autosaving = work.launch {
             while (true) {
-                delay(AUTOSAVE)
+                delay(if (file == null) FIRST_SAVE else AUTOSAVE)
                 autosave()
             }
         }

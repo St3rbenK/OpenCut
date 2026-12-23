@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.opencut.android.ui.ConfirmDialog
 import app.opencut.android.ui.EmptyState
+import app.opencut.android.ui.FitText
 import app.opencut.android.ui.Hint
 import app.opencut.android.ui.IconAction
 import app.opencut.android.ui.MessageBar
@@ -228,12 +229,10 @@ private fun ProjectCard(
         Row(Modifier.fillMaxWidth().padding(start = Space.md), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(vertical = Space.sm)) {
                 Text(name, color = Palette.Foreground, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
+                FitText(
                     DateUtils.formatDateTime(context, modified, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_ALL),
-                    color = Palette.MutedForeground,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    Palette.MutedForeground,
+                    MaterialTheme.typography.labelSmall,
                 )
             }
             CardMenu(name, onRename, onDuplicate, onDelete)

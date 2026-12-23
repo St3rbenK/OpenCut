@@ -2,6 +2,7 @@ package app.opencut.android.timeline
 
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import app.opencut.android.Catalog
 import app.opencut.android.Clip
 import app.opencut.android.Item
 import app.opencut.android.ItemKind
@@ -74,7 +75,7 @@ internal class Row(
     val key: String get() = lane?.id?.toString() ?: band.name
 }
 
-internal class Rows(val timeline: Timeline, val metrics: Metrics) {
+internal class Rows(val timeline: Timeline, val metrics: Metrics, val catalog: Catalog) {
     val list: List<Row>
     val main: Row
     val height: Float
@@ -123,7 +124,7 @@ internal class Rows(val timeline: Timeline, val metrics: Metrics) {
                 ends += 0.0
             }
             ends[line] = item.end
-            Block(item.id, item.start, item.end, item.title.replace('\n', ' '), item.selected, kind = kind, line = line)
+            Block(item.id, item.start, item.end, catalog.title(item).replace('\n', ' '), item.selected, kind = kind, line = line)
         }
     }
 
@@ -150,16 +151,18 @@ internal class Rows(val timeline: Timeline, val metrics: Metrics) {
         return top.coerceIn(first, (view - metrics.gap - main.height).coerceAtLeast(first))
     }
 
-    /** The scroll nearest to [scroll] with which a row isn't under the main track or outside. */
-    fun scrollTo(row: Row, view: Float, scroll: Float): Float {
+    /** The scroll nearest to [scroll] with which [block], or its line of texts, isn't under the main track or outside. */
+    fun scrollTo(row: Row, block: Block, view: Float, scroll: Float): Float {
         if (row === main) return scroll
+        val top = row.top + block.line * row.lineHeight
+        val bottom = top + row.lineHeight
         val kept = main.height + 2 * metrics.gap
         val room = view - metrics.ruler
         val (least, greatest) = if (row.top < main.top) {
             // The main track sticks to the bottom while it would be below.
-            row.bottom + metrics.gap - (room - kept) to row.top - metrics.gap
+            bottom + metrics.gap - (room - kept) to top - metrics.gap
         } else {
-            row.bottom + metrics.gap - room to row.top - metrics.gap - kept
+            bottom + metrics.gap - room to top - metrics.gap - kept
         }
         val most = mostScroll(view)
         val from = least.coerceIn(0f, most)
@@ -252,6 +255,12 @@ internal class Sight(
     }
 
     fun addLeft(): Float = x(rows.main.blocks.lastOrNull()?.end ?: 0.0) + metrics.addGap
+
+    /** What can be lifted there. The button on a cut is only for tapping: beside short clips it covers most of them. */
+    fun held(x: Float, y: Float): Hit = when (val hit = hit(x, y)) {
+        is Hit.OnCut -> blockAt(rows.main, x, y)?.let { Hit.OnBlock(rows.main, it) } ?: hit
+        else -> hit
+    }
 
     fun hit(x: Float, y: Float): Hit {
         val row = rowAt(y) ?: return Hit.Nothing

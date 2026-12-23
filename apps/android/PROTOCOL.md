@@ -84,7 +84,7 @@ fun addMedia(media: Long, place: Place); fun addMedia(media: Long, target: Strin
 fun replaceMedia(clip: Long, media: Long); fun replaceMedia(clip: Long, uri: Uri)
 fun relink(media: Long, uri: Uri)                          // Media.missing
 fun renameMedia(media: Long, name: String); fun removeMedia(media: Long); fun removeUnusedMedia()
-fun save(): Boolean; fun open(project: File)               // false: could not be written. It also saves by itself every 30 s
+fun save(): Boolean; fun open(project: File)               // false: could not be written. It also saves by itself every 30 s, and a new project 2 s after something enters it
 fun importSrt(uri: Uri); suspend fun exportSrt(uri: Uri): Boolean
 
 // Clips
