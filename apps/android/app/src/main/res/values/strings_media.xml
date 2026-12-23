@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="media_add">Add</string>
+    <string name="media_at_end">At the end</string>
+    <string name="media_at_playhead">At the playhead</string>
+    <string name="media_overlay_hint">It goes on top of the video, at the playhead.</string>
+    <string name="media_add_video">Videos and photos</string>
+    <string name="media_add_sound">Music or sound</string>
+    <string name="media_add_files">From files</string>
+    <string name="media_from_project">Already in this project</string>
+    <string name="media_no_app">This phone has no app for that</string>
+    <string name="media_no_room">Not enough space on the phone</string>
+    <plurals name="media_unreadable">
+        <item quantity="one">Could not read %d file</item>
+        <item quantity="other">Could not read %d files</item>
+    </plurals>
+    <string name="media_library">Media</string>
+    <string name="media_import">Import</string>
+    <string name="media_all">All</string>
+    <string name="media_videos">Videos</string>
+    <string name="media_photos">Photos</string>
+    <string name="media_sounds">Sounds</string>
+    <string name="media_unused">Not used</string>
+    <string name="media_empty">Nothing imported yet</string>
+    <string name="media_none_here">Nothing of this kind</string>
+    <string name="media_missing">File not found</string>
+    <plurals name="media_missing_count">
+        <item quantity="one">%d file was not found: tap it to find it</item>
+        <item quantity="other">%d files were not found: tap them to find them</item>
+    </plurals>
+    <plurals name="media_remove_unused">
+        <item quantity="one">Remove this %d file</item>
+        <item quantity="other">Remove these %d files</item>
+    </plurals>
+    <string name="media_unpick">Back to the filters</string>
+    <string name="media_insert">Insert</string>
+    <string name="media_append">At the end</string>
+    <string name="media_overlay">Overlay</string>
+    <string name="media_only_sound">Only sound</string>
+    <string name="media_listen">Listen</string>
+    <string name="media_stop">Stop</string>
+    <string name="media_listen_to">Listen to %1$s</string>
+    <string name="media_listen_stop">Stop %1$s</string>
+    <string name="media_find">Find file</string>
+    <string name="media_swap">Swap file</string>
+    <string name="media_rename">Rename</string>
+    <string name="media_remove">Remove</string>
+    <string name="media_remove_title">Remove from the project?</string>
+    <string name="media_remove_text">The clips made from “%1$s” go too. You can undo it.</string>
+    <string name="media_replace">Replace</string>
+    <string name="media_replace_pick">Another file from this phone</string>
+    <string name="media_replace_hint">The new one keeps the clip’s place, cuts and look.</string>
+</resources>

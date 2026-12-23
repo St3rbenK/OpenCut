@@ -20,7 +20,12 @@ pub struct Decoders {
     open: HashMap<DecoderKey, VideoDecoder>,
     /// The last mask drawn for each side: they rarely change.
     masks: HashMap<u8, (Mask, (usize, usize), Vec<u8>)>,
+    /// Photos scaled for the size before this one: a preview goes back and
+    /// forth between two, and reading a photo again takes long.
+    parked: (Size, HashMap<DecoderKey, VideoDecoder>),
 }
+
+type Size = (u32, u32);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct DecoderKey {
@@ -48,7 +53,30 @@ impl Decoders {
             upscale,
             open: HashMap::new(),
             masks: HashMap::new(),
+            parked: ((0, 0), HashMap::new()),
         }
+    }
+
+    /// Draws at another size from now on, keeping the files open.
+    pub fn resize(&mut self, size: (u32, u32)) {
+        if size == self.size {
+            return;
+        }
+        let mut photos = HashMap::new();
+        for (key, mut decoder) in std::mem::take(&mut self.open) {
+            let times = if key.double { 2 } else { 1 };
+            if decoder.resize(size.0 * times, size.1 * times) {
+                self.open.insert(key, decoder);
+            } else {
+                photos.insert(key, decoder);
+            }
+        }
+        let (parked_size, parked) = std::mem::replace(&mut self.parked, (self.size, photos));
+        if parked_size == size {
+            self.open.extend(parked);
+        }
+        self.masks.clear();
+        self.size = size;
     }
 
     pub fn size(&self) -> (u32, u32) {

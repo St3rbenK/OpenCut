@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="export_title">Exportar</string>
+    <string name="export_kind_video">Vídeo</string>
+    <string name="export_kind_sound">Só o som</string>
+    <string name="export_kind_gif">GIF</string>
+    <string name="export_kind_picture">Quadro atual</string>
+    <string name="export_resolution">Resolução</string>
+    <string name="export_frame_rate">Quadros por segundo</string>
+    <string name="export_same">Igual ao vídeo (%1$d)</string>
+    <string name="export_quality">Qualidade</string>
+    <string name="export_megabits">%1$d Mb/s</string>
+    <string name="export_kilobits">%1$d kb/s</string>
+    <string name="export_size">Tamanho</string>
+    <string name="export_sound">Som</string>
+    <string name="export_frame_at">A imagem na posição atual, %1$s.</string>
+    <string name="export_range">Quanto exportar</string>
+    <string name="export_range_all">Tudo</string>
+    <string name="export_range_part">Uma parte</string>
+    <string name="export_from">De</string>
+    <string name="export_to">Até</string>
+    <string name="export_fps">%1$d fps</string>
+    <string name="export_about">cerca de %1$s</string>
+    <string name="export_no_room">Pode não caber: o celular está quase cheio.</string>
+    <string name="export_start">Exportar</string>
+    <string name="export_running">Exportando</string>
+    <string name="export_stopping">Parando</string>
+    <string name="export_saving">Salvando na galeria</string>
+    <string name="export_keep_open">Mantenha o OpenCut aberto até terminar.</string>
+    <string name="export_saved">Salvo em %1$s.</string>
+    <string name="export_not_saved">O arquivo está pronto, mas não foi possível salvá-lo na galeria. O celular está cheio?</string>
+    <string name="export_failed">A exportação falhou: %1$s</string>
+    <string name="export_share">Compartilhar</string>
+    <string name="export_open">Abrir</string>
+    <string name="export_retry">Tentar de novo</string>
+    <string name="export_again">Voltar às opções</string>
+    <string name="export_format">Formato</string>
+</resources>

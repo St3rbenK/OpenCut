@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="timeline_name">Timeline</string>
+    <string name="timeline_empty">Nothing on the timeline yet</string>
+    <string name="timeline_empty_hint">Add a video or a photo to begin</string>
+    <string name="timeline_add_media">Add media</string>
+    <string name="timeline_select_several">Select several</string>
+    <string name="timeline_tap_to_select">Tap what you want to select</string>
+    <plurals name="timeline_selected">
+        <item quantity="one">%d selected</item>
+        <item quantity="other">%d selected</item>
+    </plurals>
+    <string name="timeline_select_all">Select all</string>
+    <string name="timeline_snapping">Snap to edges</string>
+    <string name="timeline_on">On</string>
+    <string name="timeline_off">Off</string>
+    <string name="timeline_select_here">Select %1$s</string>
+    <string name="timeline_next_cut">Next cut</string>
+    <string name="timeline_previous_cut">Previous cut</string>
+    <string name="timeline_zoom_in">Zoom in</string>
+    <string name="timeline_zoom_out">Zoom out</string>
+    <string name="timeline_captions">Captions</string>
+    <string name="timeline_texts">Texts</string>
+    <string name="timeline_overlay">Overlay track</string>
+    <string name="timeline_main">Main track</string>
+    <string name="timeline_audio">Audio track</string>
+    <string name="timeline_hidden">Hidden</string>
+    <string name="timeline_muted">Muted</string>
+    <string name="timeline_locked">Locked</string>
+    <string name="timeline_ducked">Quieter under other sound</string>
+    <string name="timeline_track_settings">Open the track settings</string>
+    <string name="timeline_track_volume">Track volume</string>
+    <string name="timeline_mute">Mute</string>
+    <string name="timeline_unmute">Unmute</string>
+    <string name="timeline_hide">Hide</string>
+    <string name="timeline_show">Show</string>
+    <string name="timeline_lock">Lock</string>
+    <string name="timeline_unlock">Unlock</string>
+    <string name="timeline_duck">Quieter under other sound</string>
+    <string name="timeline_no_duck">Same volume under other sound</string>
+    <string name="timeline_rename">Rename</string>
+    <string name="timeline_rename_track">Rename the track</string>
+    <string name="timeline_close_gaps">Close the gaps</string>
+    <string name="timeline_move_up">Move up</string>
+    <string name="timeline_move_down">Move down</string>
+    <string name="timeline_preview">Preview</string>
+    <string name="timeline_preview_next">Select the next thing in the picture</string>
+    <string name="timeline_move_earlier">Move the selected clip earlier</string>
+    <string name="timeline_move_later">Move the selected clip later</string>
+    <string name="timeline_edit_transition">Transition at the nearest cut</string>
+</resources>

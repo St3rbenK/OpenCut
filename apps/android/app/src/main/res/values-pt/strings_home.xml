@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_title">O que vamos criar hoje?</string>
+    <string name="home_new">Novo projeto</string>
+    <string name="home_new_hint">Comece com um vídeo do seu celular</string>
+    <string name="home_projects">Projetos</string>
+    <string name="home_untitled">Sem título</string>
+    <string name="home_empty">Nenhum projeto ainda</string>
+    <string name="home_empty_hint">O que você editar fica salvo aqui automaticamente.</string>
+    <string name="home_more">Opções de %1$s</string>
+    <string name="home_rename">Renomear</string>
+    <string name="home_duplicate">Duplicar</string>
+    <string name="home_delete">Excluir</string>
+    <string name="home_rename_title">Renomear projeto</string>
+    <string name="home_save">Salvar</string>
+    <string name="home_delete_title">Excluir projeto?</string>
+    <string name="home_delete_text">“%1$s” será excluído. Isso não pode ser desfeito.</string>
+    <string name="home_copy_name">%1$s cópia</string>
+    <string name="home_name_taken">Outro projeto já tem esse nome.</string>
+    <string name="home_failed">Não deu certo. O armazenamento está cheio?</string>
+</resources>

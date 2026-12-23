@@ -3897,6 +3897,7 @@ dependencies = [
  "jni",
  "opencut-editor",
  "opencut-media",
+ "serde",
  "serde_json",
 ]
 

@@ -3,7 +3,13 @@
 
     <!-- Downloading speech models for auto captions. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Voice-overs. Asked for when the first recording starts. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- The rest works without one. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
+    <!-- configChanges: Compose follows these by itself. Starting over, as when
+         the system turns dark in the evening, would end an export or a recording. -->
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
@@ -12,6 +18,7 @@
         android:theme="@style/Theme.OpenCut">
         <activity
             android:name=".MainActivity"
+            android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|keyboard|keyboardHidden|navigation"
             android:exported="true"
             android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize">

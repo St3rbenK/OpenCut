@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="export_title">Export</string>
+    <string name="export_kind_video">Video</string>
+    <string name="export_kind_sound">Sound only</string>
+    <string name="export_kind_gif">GIF</string>
+    <string name="export_kind_picture">Current frame</string>
+    <string name="export_resolution">Resolution</string>
+    <string name="export_frame_rate">Frames per second</string>
+    <string name="export_same">Same as video (%1$d)</string>
+    <string name="export_quality">Quality</string>
+    <string name="export_megabits">%1$d Mb/s</string>
+    <string name="export_kilobits">%1$d kb/s</string>
+    <string name="export_size">Size</string>
+    <string name="export_sound">Sound</string>
+    <string name="export_frame_at">The picture at the playhead, %1$s.</string>
+    <string name="export_range">How much</string>
+    <string name="export_range_all">Everything</string>
+    <string name="export_range_part">A part</string>
+    <string name="export_from">From</string>
+    <string name="export_to">To</string>
+    <string name="export_fps">%1$d fps</string>
+    <string name="export_about">about %1$s</string>
+    <string name="export_no_room">It may not fit: the phone is almost full.</string>
+    <string name="export_start">Export</string>
+    <string name="export_running">Exporting</string>
+    <string name="export_stopping">Stopping</string>
+    <string name="export_saving">Saving to the gallery</string>
+    <string name="export_keep_open">Keep OpenCut open until it is done.</string>
+    <string name="export_saved">Saved in %1$s.</string>
+    <string name="export_not_saved">The file is ready, but could not be saved to the gallery. Is the phone full?</string>
+    <string name="export_failed">Export failed: %1$s</string>
+    <string name="export_share">Share</string>
+    <string name="export_open">Open</string>
+    <string name="export_retry">Try again</string>
+    <string name="export_again">Back to the options</string>
+    <string name="export_format">Format</string>
+</resources>

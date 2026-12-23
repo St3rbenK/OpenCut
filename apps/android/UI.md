@@ -1,0 +1,90 @@
+# The Android app's screens
+
+How the Compose side is laid out. What the panels may ask of the engine is in [PROTOCOL.md](PROTOCOL.md).
+
+| File (`app/src/main/java/app/opencut/android/`) | Holds |
+|---|---|
+| `MainActivity.kt` | the theme, and home or the editor |
+| `HomeScreen.kt`, `Projects.kt` | the start screen; project files, their pictures and lengths |
+| `EditorScreen.kt` | top bar, transport, toolbar, panel host, Back, autosave |
+| `EditorUi.kt` | `Panel`, `EditorUi` (what is open, the export settings), `LocalEditorUi` |
+| `PreviewArea.kt`, `TimelineView.kt` | the two big areas |
+| `preview/` | what fingers do to the picture (`PreviewHands`), boxes that may be turned |
+| `timeline/` | where things are (`Rows`), gestures (`Hands`, `Drags`), drawing (`Paint`), track heads and their menu (`Heads`), `ScrubBar`, the timeline as one line, and `TimelineState`: zoom, scroll, snapping, choosing several |
+| `panels/*.kt` | what opens in place of the toolbar |
+| `ui/*.kt` | theme and components |
+
+## Filling in a panel
+
+Every panel is `@Composable fun XPanel(editor: Editor, onClose: () -> Unit)` in package
+`app.opencut.android.panels`, already wired to the shell:
+
+- `MediaPanel.kt`: `ImportPanel` `LibraryPanel` `ReplacePanel`, and `LocalPickers`: every file picker of the app, registered once by `EditorScreen` so that an answer is never lost when the system restarts the app under the picker
+- `TextPanels.kt`: `TextEditPanel` `TextStylePanel` `TextAnimationPanel` `TextTemplatesPanel`; `ShapePanels.kt`: `ShapesPanel`; `CaptionPanels.kt`: `CaptionsListPanel`; `AutoCaptionsPanel.kt`: `AutoCaptionsPanel`; what they share is in `TextPieces.kt`
+- `LookPanels.kt`: `FiltersPanel` `AdjustPanel` `EffectsPanel` `TransformPanel` `MaskPanel` `ChromaKeyPanel` `BlendPanel` `BackgroundPanel` `AnimationsPanel` `KeyframesPanel` `TransitionsPanel` `SpeedPanel`, and `KeyframeButton(editor)` for the transport row
+- `SoundPanels.kt`: `VolumePanel` `SoundToolsPanel` `VoiceOverPanel` `BeatsPanel` `MusicPanel`
+- `ExportPanel.kt`: `ExportPanel` `FormatPanel`
+
+1. Write the panel inside `PanelFrame`.
+2. Add it to the `…PanelsReady` set at the top of its file. **Until then the toolbar has no button
+   for it**, so an unfinished panel never reaches anybody.
+3. Put its texts in `strings_<area>.xml` (`text`, `look`, `sound`, `export`, `media`), in both
+   `values/` and `values-pt/`, names starting with `<area>_`.
+
+A panel fills the space it is given (about 40% of the height) and never opens a modal sheet, so the
+preview stays in sight. The shell closes a panel whose `Need` (a clip, or a text or caption) is no
+longer selected; still, read the selection with `?: return`, since it may go a frame earlier.
+Selecting another clip keeps the panel open: `remember(clip.id)` whatever belongs to the clip.
+
+`LocalEditorUi.current` gives the `EditorUi`: `open(Panel.X)`, `openImport(ImportTarget)`,
+`openTransitions(clipBefore)`, `closePanel()`; `cut` is the clip before the cut being edited,
+`importTarget` where imports go, `export` the export settings the top bar sums up.
+
+`PreviewArea(editor, modifier)` gets a fixed size to fill. `TimelineView(editor, onAdd, onCut)` gets a
+greatest height: 38% of the screen, 17% while a panel is open (room for two rows when what is selected is not on the main track). It fills it, so the preview
+keeps its size, and scrolls its tracks; the main one never leaves. `LocalEditorUi.current.timeline` is its state.
+On short screens (under 620dp) an open panel leaves only a `ScrubBar` in its place, and nothing under 420dp, as with the keyboard up.
+During a voice-over the timeline and the preview take no touches.
+
+## Files the app keeps
+
+Projects are saved when the app is left or closed, every 30 seconds while editing, and before an
+export or captions. The home screen deletes copied media, voice-overs and unpublished exports that
+no saved project uses (`forgetUnusedFiles`), once no editor is open.
+
+## Components (`app.opencut.android.ui`)
+
+```kotlin
+PanelFrame(title, onClose, modifier, tabs: List<String>, tab: Int, onTab, onReset: (() -> Unit)?, scroll = true) { … }
+ValueSlider(label, value: Float, onChange, modifier, range, default: Float?, format, enabled, track: Brush?, onFinished)
+ChipRow(options: List<Pair<String, T>>, selected: T?, onSelect, modifier)
+SegmentedTabs(labels, selected: Int, onSelect, modifier)
+PickGrid(items, selected: T?, onPick, label: @Composable (T) -> String, modifier, cellWidth, pictureRatio, isOn) { item -> … }   // needs scroll = false; isOn lights several
+SwatchRow(color: Long?, onPick, modifier, swatches)
+ColorPicker(color: Long, onChange, modifier, swatches, onFinished)
+SwitchRow(label, checked, onChange, modifier, hint, enabled)
+ToolButton(icon, label, onClick, modifier, enabled, active, tint); ToolStrip(modifier) { … }
+IconAction(icon, description, onClick, modifier, enabled, tint, iconSize)
+PrimaryButton / SecondaryButton(label, onClick, modifier, enabled, icon)
+SectionLabel(text); Hint(text)
+EmptyState(icon, title, modifier, hint, action)
+ConfirmDialog(title, text, confirm, onConfirm, onDismiss, destructive, other: Pair<String, () -> Unit>?)   // other: in place of Cancel
+TextDialog(title, value, confirm, onConfirm, onDismiss, blank: String?)   // blank: what no text means; null refuses it
+ProgressDialog(title, progress: Float?, onCancel: (() -> Unit)?, detail)
+MessageBar(message, onDismiss, modifier)      // the shell shows editor.message with it
+rememberTick(): () -> Unit                    // haptic tick, for snaps
+percent(Float): String; rgb(Long): Color; hex(Long): String
+```
+
+- `ValueSlider`: `onChange` is every move, `onFinished` once at the end: with `Editor`, pass
+  `live = true` in the first and call `endLive()` in the second. It catches on `default` and a
+  double tap goes back to it. It moves by as much as the finger does, so a touch never jumps.
+- Colours are `Long` 0xRRGGBB like the engine's. Draw with `Palette` (track colours too), `Space`,
+  `Radius` and `MaterialTheme.typography` (Inter; `labelSmall`, 11sp, is the smallest there is).
+- The app is always dark. `Palette` follows `dark()` in `apps/desktop/src/theme.rs`: change both.
+
+## Icons
+
+`painterResource(R.drawable.ic_<name>)`, the Lucide name with underscores. Missing one? Add it to
+`NAMES` in `tools/icons.py` and run `python3 apps/android/tools/icons.py`. There are no Material icons.
+Licences of Lucide and Inter ship in `assets/licenses/`.
