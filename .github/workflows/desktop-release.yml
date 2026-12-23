@@ -30,8 +30,10 @@ env:
 jobs:
   macos:
     name: macOS (universal)
-    # macos-15 stopped getting runners (jobs sat queued and were cancelled).
-    runs-on: macos-latest
+    # The Apple silicon machines (macos-latest, macos-15, macos-26) stopped
+    # answering: jobs sat queued for 15 minutes and were cancelled. This Intel
+    # one does. It builds both architectures, but can only run the Intel one.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -64,11 +66,11 @@ jobs:
           bun run crates/media/setup/setup.ts --target macos-aarch64
           bun run crates/media/setup/setup.ts --target macos-x86_64
 
-      - name: Test decoding
+      - name: Test decoding (Intel)
         run: |
-          export FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-aarch64"
+          export FFMPEG_DIR="$PWD/.cache/media/ffmpeg-${{ steps.pins.outputs.ffmpeg }}-macos-x86_64"
           export DYLD_LIBRARY_PATH="$FFMPEG_DIR/lib"
-          cargo test --release -p opencut-media --target aarch64-apple-darwin
+          cargo test --release -p opencut-media --target x86_64-apple-darwin
 
       - name: Build
         env:
