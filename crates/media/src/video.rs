@@ -119,6 +119,22 @@ impl VideoDecoder {
         self
     }
 
+    /// Scales frames to another size from now on, without opening the file
+    /// again. False for a photo, whose full picture is gone.
+    pub fn resize(&mut self, max_width: u32, max_height: u32) -> bool {
+        let Source::Stream(stream) = &mut self.source else {
+            return false;
+        };
+        let size = (max_width.max(2), max_height.max(2));
+        if size.0 > self.max_size.0 || size.1 > self.max_size.1 {
+            // Those kept to play backwards are too small now.
+            stream.backward = stream.backward.take().map(|_| VecDeque::new());
+        }
+        self.max_size = size;
+        (self.scaler, stream.shrinker) = (None, None);
+        true
+    }
+
     /// The frame on screen at `time` seconds into the file.
     pub fn frame_at(&mut self, time: f64) -> Result<Option<VideoFrame>, Error> {
         let (max_size, upscale, cover) = (self.max_size, self.upscale, self.cover);

@@ -1,25 +1,45 @@
 //! JNI entry points for the Android app (`app.opencut.android.Engine`).
-//! A session is a boxed `Session` behind a `jlong` handle; playback audio
-//! has its own handle so it mixes on the audio thread without holding the
-//! session. Panics become error strings instead of taking the app down.
+//! An open edit is a boxed `Bridge` behind a `jlong` handle; playback
+//! audio, filmstrips and recordings have handles of their own, so none of
+//! them waits for the edit. Panics never cross into Java.
 
-pub mod session;
+// The catalog and the state are large pieces of JSON.
+#![recursion_limit = "256"]
+
+mod filmstrip;
 mod logcat;
+mod recording;
+mod samples;
+pub mod session;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 
 use editor::mixer::TrackAudio;
 use jni::JNIEnv;
-use jni::objects::{JClass, JString};
+use jni::objects::{JByteArray, JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jbyteArray, jdouble, jfloatArray, jint, jlong, jstring};
 use serde_json::json;
 
-use session::Session;
+use filmstrip::Filmstrip;
+use recording::Recording;
+use session::Bridge;
 
-fn session<'a>(handle: jlong) -> &'a Mutex<Session> {
+fn bridge<'a>(handle: jlong) -> &'a Bridge {
     // SAFETY: handles come from `create` and live until `destroy`.
-    unsafe { &*(handle as *const Mutex<Session>) }
+    unsafe { &*(handle as *const Bridge) }
+}
+
+fn boxed<T>(value: T) -> jlong {
+    Box::into_raw(Box::new(value)) as jlong
+}
+
+/// Takes back what `boxed` gave out.
+///
+/// # Safety
+/// `handle` came from `boxed::<T>`, and nothing uses it any more.
+unsafe fn unboxed<T>(handle: jlong) -> Option<Box<T>> {
+    // SAFETY: as above.
+    (handle != 0).then(|| unsafe { Box::from_raw(handle as *mut T) })
 }
 
 fn string(env: &mut JNIEnv, value: &JString) -> String {
@@ -30,15 +50,14 @@ fn to_java(env: &mut JNIEnv, value: &str) -> jstring {
     env.new_string(value).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
-/// Width and height (little-endian u32s) followed by RGBA pixels.
-fn picture(env: &mut JNIEnv, width: u32, height: u32, rgba: &[u8]) -> jbyteArray {
-    let mut bytes = Vec::with_capacity(8 + rgba.len());
+/// `before`, then width and height (little-endian u32s) and RGBA pixels.
+fn picture(env: &mut JNIEnv, before: &[u8], width: u32, height: u32, rgba: &[u8]) -> jbyteArray {
+    let mut bytes = Vec::with_capacity(before.len() + 8 + rgba.len());
+    bytes.extend_from_slice(before);
     bytes.extend_from_slice(&width.to_le_bytes());
     bytes.extend_from_slice(&height.to_le_bytes());
     bytes.extend_from_slice(rgba);
-    env.byte_array_from_slice(&bytes)
-        .map(|a| a.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    env.byte_array_from_slice(&bytes).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 fn floats(env: &mut JNIEnv, values: &[f32]) -> jfloatArray {
@@ -62,25 +81,25 @@ pub extern "system" fn Java_app_opencut_android_Engine_init(
 ) {
     let data_dir = string(&mut env, &data_dir);
     let version = string(&mut env, &version);
-    editor::paths::set_app_data_dir(data_dir.into());
-    editor::set_app_version(&version);
-    logcat::route_ffmpeg_log();
+    guarded((), || {
+        editor::paths::set_app_data_dir(data_dir.into());
+        editor::set_app_version(&version);
+        logcat::route_ffmpeg_log();
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_opencut_android_Engine_create(_: JNIEnv, _: JClass) -> jlong {
-    Box::into_raw(Box::new(Mutex::new(Session::new()))) as jlong
+    guarded(0, || boxed(Bridge::default()))
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_opencut_android_Engine_destroy(_: JNIEnv, _: JClass, handle: jlong) {
-    if handle != 0 {
-        // SAFETY: made by `create`, destroyed once.
-        drop(unsafe { Box::from_raw(handle as *mut Mutex<Session>) });
-    }
+    // SAFETY: made by `create`, destroyed once.
+    guarded((), || drop(unsafe { unboxed::<Bridge>(handle) }));
 }
 
-/// Runs a JSON command; returns the timeline state, or `{"error": …}`.
+/// Runs a JSON command; returns its answer, or `{"error": …, "code": …}`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_opencut_android_Engine_command(
     mut env: JNIEnv,
@@ -89,14 +108,11 @@ pub extern "system" fn Java_app_opencut_android_Engine_command(
     command: JString,
 ) -> jstring {
     let command = string(&mut env, &command);
-    let result = guarded(Err("the engine stopped unexpectedly".to_string()), || {
-        session(handle).lock().unwrap().command(&command)
+    let crashed = json!({ "error": "The engine stopped unexpectedly", "code": "crashed" });
+    let answer = guarded(crashed, || {
+        bridge(handle).command(&command).unwrap_or_else(|problem| problem.to_json())
     });
-    let out = match result {
-        Ok(state) => state.to_string(),
-        Err(error) => json!({ "error": error }).to_string(),
-    };
-    to_java(&mut env, &out)
+    to_java(&mut env, &answer.to_string())
 }
 
 #[unsafe(no_mangle)]
@@ -108,11 +124,10 @@ pub extern "system" fn Java_app_opencut_android_Engine_renderFrame(
     max_width: jint,
     max_height: jint,
 ) -> jbyteArray {
-    let frame = guarded(None, || {
-        Some(session(handle).lock().unwrap().render_frame(time, max_width as u32, max_height as u32))
-    });
+    let frame =
+        guarded(None, || Some(bridge(handle).render_frame(time, max_width.max(2) as u32, max_height.max(2) as u32)));
     match frame {
-        Some((w, h, rgba)) => picture(&mut env, w, h, &rgba),
+        Some((w, h, rgba)) => picture(&mut env, &[], w, h, &rgba),
         None => std::ptr::null_mut(),
     }
 }
@@ -126,11 +141,28 @@ pub extern "system" fn Java_app_opencut_android_Engine_thumbnail(
     width: jint,
     height: jint,
 ) -> jbyteArray {
-    let picture_data = guarded(None, || {
-        session(handle).lock().unwrap().thumbnail(media as u64, width as u32, height as u32)
-    });
-    match picture_data {
-        Some((w, h, rgba)) => picture(&mut env, w, h, &rgba),
+    let small = guarded(None, || bridge(handle).thumbnail(media as u64, width.max(2) as u32, height.max(2) as u32));
+    match small {
+        Some((w, h, rgba)) => picture(&mut env, &[], w, h, &rgba),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// A filter, effect or transition shown on a picture `thumbnail` gave.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_opencut_android_Engine_sample(
+    mut env: JNIEnv,
+    _: JClass,
+    list: JString,
+    value: JString,
+    from: JByteArray,
+    to: JByteArray,
+) -> jbyteArray {
+    let (list, value) = (string(&mut env, &list), string(&mut env, &value));
+    let from = env.convert_byte_array(&from).unwrap_or_default();
+    let to = env.convert_byte_array(&to).unwrap_or_default();
+    match guarded(None, || samples::sample(&list, &value, &from, &to)) {
+        Some((w, h, rgba)) => picture(&mut env, &[], w, h, &rgba),
         None => std::ptr::null_mut(),
     }
 }
@@ -142,8 +174,64 @@ pub extern "system" fn Java_app_opencut_android_Engine_waveform(
     handle: jlong,
     media: jlong,
 ) -> jfloatArray {
-    let peaks = guarded(Vec::new(), || session(handle).lock().unwrap().waveform(media as u64));
+    let peaks = guarded(Vec::new(), || bridge(handle).waveform(media as u64));
     floats(&mut env, &peaks)
+}
+
+/// How a text looks in some style, see `session::text_picture`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_opencut_android_Engine_textPicture(
+    mut env: JNIEnv,
+    _: JClass,
+    request: JString,
+    width: jint,
+    height: jint,
+) -> jbyteArray {
+    let request = string(&mut env, &request);
+    let (width, height) = (width.clamp(2, 1024) as u32, height.clamp(2, 1024) as u32);
+    match guarded(None, || session::text_picture(&request, width, height).ok()) {
+        Some(rgba) => picture(&mut env, &[], width, height, &rgba),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Starts reading pictures along a video; 0 when it has none.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_opencut_android_Engine_filmstripStart(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    media: jlong,
+    height: jint,
+) -> jlong {
+    guarded(0, || Filmstrip::start(bridge(handle), media as u64, height.max(2) as u32).map_or(0, boxed))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_opencut_android_Engine_filmstripStep(_: JNIEnv, _: JClass, strip: jlong) -> jdouble {
+    // SAFETY: made by `filmstripStart`, until `filmstripStop`.
+    unsafe { &*(strip as *const Filmstrip) }.step
+}
+
+/// Waits for the next picture: its place, then as `renderFrame`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_opencut_android_Engine_filmstripNext(
+    mut env: JNIEnv,
+    _: JClass,
+    strip: jlong,
+) -> jbyteArray {
+    // SAFETY: made by `filmstripStart`, until `filmstripStop`.
+    let strip = unsafe { &*(strip as *const Filmstrip) };
+    match guarded(None, || strip.next()) {
+        Some((index, w, h, rgba)) => picture(&mut env, &(index as u32).to_le_bytes(), w, h, &rgba),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_opencut_android_Engine_filmstripStop(_: JNIEnv, _: JClass, strip: jlong) {
+    // SAFETY: made by `filmstripStart`, stopped once.
+    guarded((), || drop(unsafe { unboxed::<Filmstrip>(strip) }));
 }
 
 /// Starts a playback mix from `time`; returns its own handle.
@@ -155,124 +243,84 @@ pub extern "system" fn Java_app_opencut_android_Engine_audioStart(
     time: jdouble,
     rate: jint,
 ) -> jlong {
-    let plan = session(handle).lock().unwrap().audio_plan(time);
-    Box::into_raw(Box::new(TrackAudio::new(plan, rate as u32))) as jlong
+    guarded(0, || boxed(TrackAudio::new(bridge(handle).audio_plan(time), rate as u32)))
 }
 
+/// The next stretch of stereo samples; empty at the end.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_opencut_android_Engine_audioNext(
     mut env: JNIEnv,
     _: JClass,
     audio: jlong,
 ) -> jfloatArray {
-    // SAFETY: made by `audioStart`, used from one thread, until `audioStop`.
-    let track = unsafe { &mut *(audio as *mut TrackAudio) };
-    let chunk = guarded(Vec::new(), || track.next_chunk().unwrap_or_default());
+    let chunk = guarded(Vec::new(), || {
+        // SAFETY: made by `audioStart`, used from one thread, until `audioStop`.
+        let track = unsafe { (audio as *mut TrackAudio).as_mut() };
+        track.and_then(|track| track.next_chunk()).unwrap_or_default()
+    });
     floats(&mut env, &chunk)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_opencut_android_Engine_audioStop(_: JNIEnv, _: JClass, audio: jlong) {
-    if audio != 0 {
-        // SAFETY: made by `audioStart`, stopped once.
-        drop(unsafe { Box::from_raw(audio as *mut TrackAudio) });
+    // SAFETY: made by `audioStart`, stopped once.
+    guarded((), || drop(unsafe { unboxed::<TrackAudio>(audio) }));
+}
+
+/// Opens a new WAV for a voice-over; 0 if it can't.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_opencut_android_Engine_recordStart(
+    _: JNIEnv,
+    _: JClass,
+    rate: jint,
+    channels: jint,
+) -> jlong {
+    guarded(0, || Recording::start(rate as u32, channels as u16).map_or(0, boxed))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_opencut_android_Engine_recordWrite(
+    env: JNIEnv,
+    _: JClass,
+    recording: jlong,
+    samples: JFloatArray,
+    count: jint,
+) -> jboolean {
+    let mut chunk = vec![0.0; count.max(0) as usize];
+    if env.get_float_array_region(&samples, 0, &mut chunk).is_err() {
+        return 0;
     }
+    // SAFETY: made by `recordStart`, used from one thread, until `recordStop`.
+    let recording = unsafe { &mut *(recording as *mut Recording) };
+    guarded(false, || recording.write(&chunk)) as jboolean
 }
 
+/// Closes the file. Its path, or "" when nothing was kept.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_opencut_android_Engine_exportStart(
+pub extern "system" fn Java_app_opencut_android_Engine_recordStop(
     mut env: JNIEnv,
     _: JClass,
-    handle: jlong,
-    path: JString,
-    resolution: JString,
-    fps: jint,
-    quality: JString,
-) {
-    let (path, resolution, quality) =
-        (string(&mut env, &path), string(&mut env, &resolution), string(&mut env, &quality));
-    session(handle).lock().unwrap().export_start(&path, &resolution, fps as u32, &quality);
-}
-
-/// `{"progress": f, "done": bool, "error": …}`, or "" with no export.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_app_opencut_android_Engine_exportStatus(
-    mut env: JNIEnv,
-    _: JClass,
-    handle: jlong,
+    recording: jlong,
+    keep: jboolean,
 ) -> jstring {
-    let status = session(handle).lock().unwrap().export_status();
-    let out = match status {
-        None => String::new(),
-        Some((progress, done)) => json!({
-            "progress": progress,
-            "done": done.is_some(),
-            "error": done.and_then(|d| d.err()),
-        })
-        .to_string(),
-    };
-    to_java(&mut env, &out)
+    let path = guarded(None, || {
+        // SAFETY: made by `recordStart`, stopped once.
+        unsafe { unboxed::<Recording>(recording) }.and_then(|recording| recording.stop(keep != 0))
+    });
+    to_java(&mut env, &path.map(|path| path.display().to_string()).unwrap_or_default())
 }
 
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_app_opencut_android_Engine_cancelJobs(_: JNIEnv, _: JClass, handle: jlong) {
-    session(handle).lock().unwrap().cancel_jobs();
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_app_opencut_android_Engine_clearJobs(_: JNIEnv, _: JClass, handle: jlong) {
-    let mut session = session(handle).lock().unwrap();
-    session.clear_export();
-    session.clear_captioning();
-}
-
-/// Starts auto captions; returns "" or an error message.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_app_opencut_android_Engine_captionsStart(
-    mut env: JNIEnv,
-    _: JClass,
-    handle: jlong,
-    quality: JString,
-    language: JString,
-    source: JString,
-) -> jstring {
-    let (quality, language, source) =
-        (string(&mut env, &quality), string(&mut env, &language), string(&mut env, &source));
-    let result = session(handle).lock().unwrap().captions_start(&quality, &language, &source);
-    to_java(&mut env, &result.err().unwrap_or_default())
-}
-
-/// `{"stage": …, "progress": f, "done": bool, "error": …}`, or "".
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_app_opencut_android_Engine_captionsStatus(
-    mut env: JNIEnv,
-    _: JClass,
-    handle: jlong,
-) -> jstring {
-    let status = session(handle).lock().unwrap().captions_status();
-    let out = match status {
-        None => String::new(),
-        Some((stage, progress, done)) => json!({
-            "stage": stage,
-            "progress": progress,
-            "done": done.is_some(),
-            "error": done.and_then(|d| d.err()),
-        })
-        .to_string(),
-    };
-    to_java(&mut env, &out)
-}
-
+/// Whether captions of "fast", "better" or "best" quality need no download.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_opencut_android_Engine_modelDownloaded(
     mut env: JNIEnv,
     _: JClass,
     quality: JString,
 ) -> jboolean {
-    let quality = match string(&mut env, &quality).as_str() {
+    let quality = match string(&mut env, &quality).to_lowercase().as_str() {
         "fast" => editor::autocaption::Quality::Fast,
         "best" => editor::autocaption::Quality::Best,
         _ => editor::autocaption::Quality::Better,
     };
-    quality.is_downloaded() as jboolean
+    guarded(false, || quality.is_downloaded()) as jboolean
 }

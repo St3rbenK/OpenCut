@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="media_add">Adicionar</string>
+    <string name="media_at_end">No final</string>
+    <string name="media_at_playhead">Na posição atual</string>
+    <string name="media_overlay_hint">Entra por cima do vídeo, na posição atual.</string>
+    <string name="media_add_video">Vídeos e fotos</string>
+    <string name="media_add_sound">Música ou som</string>
+    <string name="media_add_files">Dos arquivos</string>
+    <string name="media_from_project">Já neste projeto</string>
+    <string name="media_no_app">Este celular não tem um app para isso</string>
+    <string name="media_no_room">Não há espaço suficiente no celular</string>
+    <plurals name="media_unreadable">
+        <item quantity="one">Não foi possível ler %d arquivo</item>
+        <item quantity="other">Não foi possível ler %d arquivos</item>
+    </plurals>
+    <string name="media_library">Mídia</string>
+    <string name="media_import">Importar</string>
+    <string name="media_all">Tudo</string>
+    <string name="media_videos">Vídeos</string>
+    <string name="media_photos">Fotos</string>
+    <string name="media_sounds">Sons</string>
+    <string name="media_unused">Sem uso</string>
+    <string name="media_empty">Nada importado ainda</string>
+    <string name="media_none_here">Nada deste tipo</string>
+    <string name="media_missing">Arquivo não encontrado</string>
+    <plurals name="media_missing_count">
+        <item quantity="one">%d arquivo não foi encontrado: toque nele para localizar</item>
+        <item quantity="other">%d arquivos não foram encontrados: toque neles para localizar</item>
+    </plurals>
+    <plurals name="media_remove_unused">
+        <item quantity="one">Remover este %d arquivo</item>
+        <item quantity="other">Remover estes %d arquivos</item>
+    </plurals>
+    <string name="media_unpick">Voltar aos filtros</string>
+    <string name="media_insert">Inserir</string>
+    <string name="media_append">No final</string>
+    <string name="media_overlay">Sobrepor</string>
+    <string name="media_only_sound">Só o som</string>
+    <string name="media_listen">Ouvir</string>
+    <string name="media_stop">Parar</string>
+    <string name="media_listen_to">Ouvir %1$s</string>
+    <string name="media_listen_stop">Parar %1$s</string>
+    <string name="media_find">Localizar</string>
+    <string name="media_swap">Trocar</string>
+    <string name="media_rename">Renomear</string>
+    <string name="media_remove">Remover</string>
+    <string name="media_remove_title">Remover do projeto?</string>
+    <string name="media_remove_text">Os clipes feitos de “%1$s” também saem. Você pode desfazer.</string>
+    <string name="media_replace">Substituir</string>
+    <string name="media_replace_pick">Outro arquivo deste celular</string>
+    <string name="media_replace_hint">O novo mantém o lugar, os cortes e o visual do clipe.</string>
+</resources>
