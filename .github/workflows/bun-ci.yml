@@ -44,7 +44,9 @@ jobs:
           auto-setup: true
 
       - name: Run CI
-        run: moon ci
+        # One at a time: the projects install side by side otherwise, and trip
+        # over each other in bun's cache on Windows.
+        run: moon ci --concurrency 1
 
   rust:
     name: Rust (${{ matrix.platform }})
