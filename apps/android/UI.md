@@ -66,6 +66,12 @@ Selecting another clip keeps the panel open: `remember(clip.id)` whatever belong
 
 During a voice-over the timeline and the preview take no touches.
 
+## Speeding up only the picture
+
+A switch in `SpeedPanel`, for clips with both a picture and a sound (`Clip.canSpeedPictureOnly`). The engine works out what is then
+heard and when (`Clip.ownSound`). The waveform and the fades on the timeline go by `soundStart`, `soundEnd` and `soundSource`, never by
+`sourceTime`, which is the picture's. Where the clip is silent there is no waveform.
+
 ## Files the app keeps
 
 Projects are saved when the app is left or closed, every 30 seconds while editing (a new one within 2 seconds of having something in it), and before an
