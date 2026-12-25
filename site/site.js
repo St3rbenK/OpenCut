@@ -12,6 +12,7 @@ const FILES = {
 const EN = {
   skip: "Go to downloads", source: "Source on GitHub", title: "Edit your videos on your own computer.",
   lead: "Cut, caption, adjust color and export up to 4K. Free, no account, open source.",
+  moved: 'This app is now called <strong>Gume</strong>. <a href="https://github.com/gume-app/gume/releases">Get the new version</a>: it opens your projects from here.',
   download: "Download", seeAll: "See every version",
   winGet: "Download for Windows", winNeeds: "Windows 10 or 11, 64-bit", winAlt: "Portable version (.zip)",
   macGet: "Download for macOS", macNeeds: "macOS 11 or newer, Apple silicon and Intel", macAlt: "Just the app (.zip)",
