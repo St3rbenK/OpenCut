@@ -7,6 +7,10 @@
 
 <h1 align="center">OpenCut</h1>
 
+> [!IMPORTANT]
+> **Este aplicativo agora se chama Gume e continua em [gume-app/gume](https://github.com/gume-app/gume).** Baixe as versões novas
+> [na página delas](https://github.com/gume-app/gume/releases). Elas abrem os seus projetos do OpenCut. Aqui não sai mais nada novo.
+
 <p align="center">
   Um editor de vídeo gratuito e de código aberto para Windows, macOS, Linux e Android.<br>
   Sem conta, sem marca d'água, e seus vídeos ficam no seu aparelho.

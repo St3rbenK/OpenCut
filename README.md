@@ -7,6 +7,10 @@
 
 <h1 align="center">OpenCut</h1>
 
+> [!IMPORTANT]
+> **This app is now called Gume, and goes on at [gume-app/gume](https://github.com/gume-app/gume).** Get new versions
+> from [its releases](https://github.com/gume-app/gume/releases). They open your OpenCut projects. Nothing new comes out here.
+
 <p align="center">
   A free, open-source video editor for Windows, macOS, Linux and Android.<br>
   No account, no watermark, and your videos stay on your device.

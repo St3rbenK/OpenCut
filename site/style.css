@@ -21,6 +21,7 @@ nav{display:flex;align-items:center;gap:18px;font-size:.95rem}
 .hero{padding:clamp(32px,7vw,76px) 0 36px}
 .lead{font-size:1.2rem;color:var(--soft);max-width:46ch;margin:18px 0 0}
 
+.moved{margin:22px 0 0;padding:14px 18px;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--mine);border-radius:8px;max-width:62ch}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:22px 24px 24px}
 .panel-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px 20px;flex-wrap:wrap}
 .panel-head p{margin:0;color:var(--soft);font-size:.95rem}
